@@ -17,12 +17,21 @@ from textual.widgets import Static
 
 from ccmux import state
 from ccmux.naming import INNER_SESSION
-from ccmux.ui.sidebar import snapshot
+from ccmux.ui.sidebar import repos, snapshot
 from ccmux.ui.sidebar.snapshot import DerivedSessionState, SessionSnapshot
-from ccmux.ui.sidebar.widgets import SessionRow, RepoSessionsList, TitleBanner, AboutPanel
+from ccmux.ui.sidebar.widgets import (
+    AboutPanel,
+    AddButton,
+    NewSessionPanel,
+    RepoHeader,
+    RepoSessionsList,
+    SessionRow,
+    TitleBanner,
+)
 
 POLL_INTERVAL = 1.0
 DEMO_POLL_INTERVAL = 1.0
+SELECTION_INACTIVITY_TIMEOUT = 10  # seconds before a selected repo group deselects itself
 POST_SELECTION_ACTIVITY_DEBOUNCE = 0.5  # seconds to ignore misleading activity caused by returning focus to the Claude Code window
 
 # --- Logging ---
@@ -48,18 +57,35 @@ class SidebarApp(App):
 
     CSS_PATH = "sidebar.tcss"
     ALLOW_SELECT = False
-    BINDINGS = [("escape", "close_about", "Close about panel")]
+    BINDINGS = [
+        ("escape", "escape", "Close about panel / clear selection"),
+        ("up", "move_group(-1)", "Move selected repo group up"),
+        ("down", "move_group(1)", "Move selected repo group down"),
+        ("left", "collapse_group(True)", "Collapse selected repo group"),
+        ("right", "collapse_group(False)", "Expand selected repo group"),
+    ]
 
     def __init__(
         self,
         snapshot_fn: Callable[[], Awaitable[list[SessionSnapshot]]] | None = None,
         poll_interval: float = POLL_INTERVAL,
         on_select: Callable[[str], None] | None = None,
+        persist_prefs: bool = False,
+        cli_runner: Callable[[list[str]], Awaitable[tuple[int, str]]] | None = None,
+        workspace_dirs_fn: Callable[[], list[Path]] | None = None,
     ) -> None:
         super().__init__()
         self._snapshot_fn = snapshot_fn
         self._poll_interval = poll_interval
         self._on_select = on_select
+        self._persist_prefs = persist_prefs
+        self._cli_runner = cli_runner or self._run_ccmux
+        self._workspace_dirs_fn = workspace_dirs_fn or repos.resolve_workspace_dirs
+        self._view = "list"
+        self._repo_order: list[str] = []
+        self._collapsed_repos: set[str] = set()
+        self._selected_repo: str | None = None
+        self._selection_timer = None
         self._last_derived: list[DerivedSessionState] | None = None
         self._blocked_sessions: set[str] = set()
         self._blocker_alerted_sessions: set[str] = set()
@@ -73,9 +99,12 @@ class SidebarApp(App):
         self._session_list = Vertical(id="instance-list")
         yield self._session_list
         yield AboutPanel(id="about-panel")
+        yield NewSessionPanel(id="new-session-panel")
+        yield AddButton()
 
     async def on_mount(self) -> None:
         self._fix_nested_tmux_resize()
+        await self._load_prefs()
         await self._refresh_sessions(caller="mount")
         self.set_interval(self._poll_interval, self._poll_refresh)
         self._register_signal_handler()
@@ -93,16 +122,25 @@ class SidebarApp(App):
             pass
 
 
+    def _show_view(self, view: str) -> None:
+        """Show one sidebar view: "list", "about", or "new"."""
+        self._view = view
+        self._about_visible = view == "about"
+        self.query_one("#instance-list").display = view == "list"
+        self.query_one(AddButton).hide()
+        self.query_one("#about-panel").display = view == "about"
+        self.query_one("#new-session-panel").display = view == "new"
+        if view == "list":
+            self.set_focus(None)
+
     def _toggle_about(self) -> None:
         """Toggle between the session list and the about panel."""
-        self._about_visible = not self._about_visible
-        self.query_one("#about-panel").display = self._about_visible
-        self.query_one("#instance-list").display = not self._about_visible
+        self._show_view("list" if self._about_visible else "about")
 
     def _close_about(self) -> None:
         """Close the about panel if it is currently visible."""
         if self._about_visible:
-            self._toggle_about()
+            self._show_view("list")
 
     def on_title_banner_clicked(self) -> None:
         """Handle title banner click by toggling the about panel."""
@@ -112,9 +150,171 @@ class SidebarApp(App):
         """Handle back button click in the about panel."""
         self._close_about()
 
-    def action_close_about(self) -> None:
-        """Close the about panel via Escape key."""
-        self._close_about()
+    def action_escape(self) -> None:
+        """Close any open panel, hide the Add bar, and clear any repo group selection."""
+        if self._view != "list":
+            self._show_view("list")
+        self.query_one(AddButton).hide()
+        self._select_group(None)
+
+    async def on_add_button_clicked(self) -> None:
+        """Open the new-session panel with fresh repo candidates."""
+        self._select_group(None)
+        dirs = await asyncio.to_thread(self._workspace_dirs_fn)
+        known = {d.snapshot.repo_path for d in (self._last_derived or [])}
+        candidates = await asyncio.to_thread(repos.discover_repos, dirs, known)
+        self._show_view("new")
+        self.query_one(NewSessionPanel).open(candidates, dirs)
+
+    def on_new_session_panel_closed(self) -> None:
+        self._show_view("list")
+
+    async def on_new_session_panel_submitted(self, message: NewSessionPanel.Submitted) -> None:
+        """Run the requested ccmux command; close the panel on success, show the error otherwise."""
+        panel = self.query_one(NewSessionPanel)
+        returncode, output = await self._cli_runner(message.args)
+        if returncode == 0:
+            panel.finish()
+            self._show_view("list")
+            await self._refresh_sessions(caller="new_session")
+        else:
+            panel.show_error(output)
+
+    @staticmethod
+    async def _run_ccmux(args: list[str]) -> tuple[int, str]:
+        result = await asyncio.to_thread(
+            subprocess.run, ["ccmux", *args], capture_output=True, text=True,
+        )
+        return result.returncode, f"{result.stdout}\n{result.stderr}".strip()
+
+    def on_app_blur(self) -> None:
+        """Clear the repo group selection and hide the Add bar when the sidebar pane loses focus."""
+        self._select_group(None)
+        self.query_one(AddButton).hide()
+
+    async def _load_prefs(self) -> None:
+        if not self._persist_prefs:
+            return
+        prefs = await asyncio.to_thread(state.get_sidebar_prefs)
+        self._repo_order = prefs["repo_order"]
+        self._collapsed_repos = set(prefs["collapsed_repos"])
+
+    async def _save_prefs(self) -> None:
+        if not self._persist_prefs:
+            return
+        await asyncio.to_thread(
+            state.update_sidebar_prefs,
+            repo_order=list(self._repo_order),
+            collapsed_repos=sorted(self._collapsed_repos),
+        )
+
+    def _groups(self) -> list[RepoSessionsList]:
+        """Repo group widgets in display order."""
+        return list(self.query(RepoSessionsList))
+
+    def _select_group(self, repo_path: str | None) -> None:
+        self._selected_repo = repo_path
+        for group in self._groups():
+            group.set_selected(group.repo_path == repo_path)
+        self._reset_selection_timeout()
+
+    def _reset_selection_timeout(self) -> None:
+        if self._selection_timer is not None:
+            self._selection_timer.stop()
+            self._selection_timer = None
+        if self._selected_repo is not None:
+            self._selection_timer = self.set_timer(
+                SELECTION_INACTIVITY_TIMEOUT, self._on_selection_timeout,
+            )
+
+    def _on_selection_timeout(self) -> None:
+        self._selection_timer = None
+        if any(row.remove_pending for row in self.query(SessionRow)):
+            self._reset_selection_timeout()
+            return
+        self._select_group(None)
+
+    async def on_session_row_remove_requested(self, message: SessionRow.RemoveRequested) -> None:
+        """Remove a session right away, or ask first when a worktree has uncommitted changes."""
+        self._reset_selection_timeout()
+        row = self.query_one(f"#sess-{message.session_name}", SessionRow)
+        if message.session_type == "worktree":
+            count = await asyncio.to_thread(snapshot.count_uncommitted_changes, message.session_path)
+            if count is None:
+                row.show_remove_confirmation(
+                    "Could not check for uncommitted changes. The worktree will be deleted.",
+                )
+                return
+            if count:
+                noun = "change" if count == 1 else "changes"
+                row.show_remove_confirmation(f"{count} uncommitted {noun} will be lost.")
+                return
+        await self._remove_session(row)
+
+    async def on_session_row_remove_confirmed(self, message: SessionRow.RemoveConfirmed) -> None:
+        self._reset_selection_timeout()
+        await self._remove_session(self.query_one(f"#sess-{message.session_name}", SessionRow))
+
+    async def _remove_session(self, row: SessionRow) -> None:
+        returncode, output = await self._cli_runner(["remove", row.session_name, "-y"])
+        if returncode == 0:
+            await self._refresh_sessions(caller="remove")
+            return
+        lines = [line for line in output.strip().splitlines() if line.strip()]
+        row.show_remove_confirmation("\n".join(lines[-2:]) or "Remove failed")
+
+    async def _set_group_collapsed(self, repo_path: str, collapsed: bool) -> None:
+        if collapsed:
+            self._collapsed_repos.add(repo_path)
+        else:
+            self._collapsed_repos.discard(repo_path)
+        for group in self._groups():
+            if group.repo_path == repo_path:
+                group.set_collapsed(collapsed)
+        await self._save_prefs()
+
+    def on_repo_header_clicked(self, message: RepoHeader.Clicked) -> None:
+        """Select the repo group whose title was clicked, or deselect it when already selected."""
+        self.set_focus(None)
+        if self._selected_repo == message.repo_path:
+            self._select_group(None)
+        else:
+            self._select_group(message.repo_path)
+
+    async def on_repo_header_toggle_clicked(self, message: RepoHeader.ToggleClicked) -> None:
+        """Toggle the collapsed state of the repo group whose arrow was clicked."""
+        self.set_focus(None)
+        await self._set_group_collapsed(
+            message.repo_path, message.repo_path not in self._collapsed_repos,
+        )
+        self._reset_selection_timeout()
+
+    async def action_collapse_group(self, collapsed: bool) -> None:
+        """Collapse or expand the selected repo group."""
+        if self._selected_repo is not None:
+            await self._set_group_collapsed(self._selected_repo, collapsed)
+            self._reset_selection_timeout()
+
+    async def action_move_group(self, delta: int) -> None:
+        """Move the selected repo group up (delta < 0) or down (delta > 0)."""
+        if self._selected_repo is None or self._session_list is None:
+            return
+        groups = self._groups()
+        paths = [group.repo_path for group in groups]
+        if self._selected_repo not in paths:
+            return
+        idx = paths.index(self._selected_repo)
+        new_idx = idx + delta
+        if not 0 <= new_idx < len(groups):
+            return
+        if delta < 0:
+            self._session_list.move_child(groups[idx], before=groups[new_idx])
+        else:
+            self._session_list.move_child(groups[idx], after=groups[new_idx])
+        paths.insert(new_idx, paths.pop(idx))
+        self._repo_order = paths
+        self._reset_selection_timeout()
+        await self._save_prefs()
 
     def _fix_nested_tmux_resize(self) -> None:
         """Work around Textual resize being broken inside nested tmux.
@@ -271,13 +471,20 @@ class SidebarApp(App):
 
             log.debug("refresh REBUILD caller=%s", caller)
             container = self._session_list
-            if not derived:
+            grouped = snapshot.order_groups(snapshot.group_by_repo(derived), self._repo_order)
+            if self._selected_repo not in grouped:
+                self._selected_repo = None
+            if not grouped:
                 new_widgets = [Static("  No sessions")]
             else:
-                grouped = snapshot.group_by_repo(derived)
                 display_names = snapshot.build_repo_display_names(grouped)
                 new_widgets = [
-                    RepoSessionsList(display_names[repo_path], entries, id=f"repo-group-{idx}")
+                    RepoSessionsList(
+                        repo_path, display_names[repo_path], entries,
+                        collapsed=repo_path in self._collapsed_repos,
+                        selected=repo_path == self._selected_repo,
+                        id=f"repo-group-{idx}",
+                    )
                     for idx, (repo_path, entries) in enumerate(grouped.items())
                 ]
             await container.remove_children()
@@ -298,6 +505,7 @@ class SidebarApp(App):
             (d.snapshot.repo_path, d.snapshot.session_name) for d in new_derived
         ]:
             return False
+        touched_groups: list[RepoSessionsList] = []
         for old_d, new_d in zip(old_derived, new_derived):
             if old_d != new_d:
                 entry = new_d.snapshot
@@ -310,6 +518,11 @@ class SidebarApp(App):
                     entry.note,
                     entry.is_shallow,
                 )
+                group = row.parent
+                if isinstance(group, RepoSessionsList) and group not in touched_groups:
+                    touched_groups.append(group)
+        for group in touched_groups:
+            group.refresh_header()
         return True
 
     async def _poll_refresh(self) -> None:
@@ -334,10 +547,19 @@ class SidebarApp(App):
         )
 
     def on_click(self, event: events.Click) -> None:
-        """Close any open note editor when clicking outside the editing row."""
+        """Close any open note editor and clear the group selection when clicking elsewhere."""
         for row in self.query(SessionRow):
             if row._editing and row not in event.widget.ancestors_with_self:
                 row.save_and_close_editor()
+        inside_header = any(isinstance(node, RepoHeader) for node in event.widget.ancestors_with_self)
+        if self._selected_repo is not None and not inside_header:
+            self._select_group(None)
+        below_list = event.screen_y >= self.query_one("#instance-list").region.bottom
+        add_button = self.query_one(AddButton)
+        if event.widget is self.screen and below_list and self._view == "list":
+            add_button.show()
+        else:
+            add_button.hide()
 
     async def on_session_row_selected(self, message: SessionRow.Selected) -> None:
         """Switch to the clicked session's tmux window and clear blocker alert."""

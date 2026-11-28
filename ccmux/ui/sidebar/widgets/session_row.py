@@ -2,13 +2,36 @@
 
 import time
 
+from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.widgets import Static, TextArea
 
+from ccmux.ui.sidebar.widgets.offsets import cells_offset
+
 EDIT_INACTIVITY_TIMEOUT = 10  # seconds before auto-saving an open note editor
+REMOVE_SLIDE_DURATION = 0.2  # seconds for the Remove box to slide in or out
+REMOVE_BOX_WIDTH = 10
+REMOVE_CONFIRM_WIDTH = 28
+
+# Breathing animation: dot color steps for one full cycle (grey→green→grey).
+# Uses exact 256-color palette entries to avoid rounding artifacts in tmux.
+#   247=#9e9e9e  108=#87af87  71=#5faf5f  77=#5fd75f  40=#00d700  46=#00ff00
+BREATH_COLORS = [
+    "#9e9e9e",  # 247 — grey (rest)
+    "#87af87",  # 108
+    "#5faf5f",  #  71
+    "#5fd75f",  #  77
+    "#00d700",  #  40
+    "#00ff00",  #  46 — green (peak)
+    "#00d700",  #  40
+    "#5fd75f",  #  77
+    "#5faf5f",  #  71
+    "#87af87",  # 108
+]
+BREATH_INTERVAL = 0.2  # seconds between color steps (10 × 0.2s = 2s cycle)
 
 
 class NoteInput(TextArea):
@@ -49,23 +72,6 @@ class NoteInput(TextArea):
 class SessionRow(Vertical):
     """A clickable 4-line row showing tree hierarchy, session status, name, and git info."""
 
-    # Breathing animation: dot color steps for one full cycle (grey→green→grey).
-    # Uses exact 256-color palette entries to avoid rounding artifacts in tmux.
-    #   247=#9e9e9e  108=#87af87  71=#5faf5f  77=#5fd75f  40=#00d700  46=#00ff00
-    _BREATH_COLORS = [
-        "#9e9e9e",  # 247 — grey (rest)
-        "#87af87",  # 108
-        "#5faf5f",  #  71
-        "#5fd75f",  #  77
-        "#00d700",  #  40
-        "#00ff00",  #  46 — green (peak)
-        "#00d700",  #  40
-        "#5fd75f",  #  77
-        "#5faf5f",  #  71
-        "#87af87",  # 108
-    ]
-    _BREATH_INTERVAL = 0.2  # seconds between color steps (10 × 0.2s = 2s cycle)
-
     class Selected(Message):
         """Posted when the user clicks a session row."""
 
@@ -81,6 +87,33 @@ class SessionRow(Vertical):
             super().__init__()
             self.session_name = session_name
             self.note = note
+
+    class RemoveRequested(Message):
+        """Posted when the user clicks a row's trash icon."""
+
+        def __init__(self, session_name: str, session_path: str, session_type: str) -> None:
+            super().__init__()
+            self.session_name = session_name
+            self.session_path = session_path
+            self.session_type = session_type
+
+    class RemoveConfirmed(Message):
+        """Posted when the user confirms removal despite uncommitted changes."""
+
+        def __init__(self, session_name: str) -> None:
+            super().__init__()
+            self.session_name = session_name
+
+    class _RemoveBox(Static):
+        def on_click(self, event: events.Click) -> None:
+            event.stop()
+            row = next(node for node in self.ancestors if isinstance(node, SessionRow))
+            if row.remove_pending:
+                self.post_message(SessionRow.RemoveConfirmed(row.session_name))
+            else:
+                self.post_message(
+                    SessionRow.RemoveRequested(row.session_name, row.session_path, row.session_type),
+                )
 
     def __init__(
         self,
@@ -98,11 +131,15 @@ class SessionRow(Vertical):
         session_id: int = 0,
         note: str = "",
         is_shallow: bool = False,
+        session_path: str = "",
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self.session_name = session_name
         self.session_id = session_id
+        self.session_path = session_path
+        self._remove_shown = False
+        self._remove_pending = False
         self.note = note
         self._last_click_time: float = 0
         self._editing: bool = False
@@ -121,7 +158,7 @@ class SessionRow(Vertical):
         self._edit_timeout_timer = None
         self._breath_timer = None
         self._breath_frame = 0
-        self._breath_offset = hash(session_name) % len(self._BREATH_COLORS)
+        self._breath_offset = hash(session_name) % len(BREATH_COLORS)
         if is_current:
             self.add_class("current")
         self._apply_blocker_alert_class(has_blocker_alert)
@@ -142,7 +179,7 @@ class SessionRow(Vertical):
         elif self.status == "blocked":
             indicator = "[#d70000]\u25cf[/]"  # ● static red
         elif self.status == "active" and self._breath_timer is not None:
-            color = self._BREATH_COLORS[(self._breath_frame + self._breath_offset) % len(self._BREATH_COLORS)]
+            color = BREATH_COLORS[(self._breath_frame + self._breath_offset) % len(BREATH_COLORS)]
             indicator = f"[{color}]\u25cf[/]"  # ● animated green
         else:
             indicator = "\u25cf"  # ● grey (idle)
@@ -195,6 +232,43 @@ class SessionRow(Vertical):
             note_input.display = False
         yield note_input
         yield Static(tail, classes="line4")
+        remove_box = self._RemoveBox("Remove", classes="remove")
+        remove_box.styles.offset = (REMOVE_CONFIRM_WIDTH, 0)
+        yield remove_box
+
+    @property
+    def remove_shown(self) -> bool:
+        return self._remove_shown
+
+    @property
+    def remove_pending(self) -> bool:
+        return self._remove_pending
+
+    def set_removable(self, removable: bool) -> None:
+        """Slide the Remove box in from the right, or back out, dropping any pending confirmation."""
+        if removable == self._remove_shown:
+            return
+        self._remove_shown = removable
+        box = self.query_one(".remove", Static)
+        if removable:
+            box.styles.animate("offset", value=cells_offset(0), duration=REMOVE_SLIDE_DURATION)
+        else:
+            self.hide_remove_confirmation()
+            box.styles.animate("offset", value=cells_offset(REMOVE_CONFIRM_WIDTH), duration=REMOVE_SLIDE_DURATION)
+
+    def show_remove_confirmation(self, text: str) -> None:
+        """Widen the Remove box with the reason removal needs confirming; the next click confirms."""
+        self._remove_pending = True
+        self._set_remove_box(f"{text}\nRemove anyway", REMOVE_CONFIRM_WIDTH)
+
+    def hide_remove_confirmation(self) -> None:
+        self._remove_pending = False
+        self._set_remove_box("Remove", REMOVE_BOX_WIDTH)
+
+    def _set_remove_box(self, text: str, width: int) -> None:
+        box = self.query_one(".remove", Static)
+        box.update(Text(text))
+        box.styles.width = width
 
     def _toggle_flash(self) -> None:
         """Toggle the blocker-alert-flash CSS class for the flash animation."""
@@ -215,7 +289,7 @@ class SessionRow(Vertical):
         should_breathe = self.status == "active"
         if should_breathe and self._breath_timer is None:
             self._breath_timer = self.set_interval(
-                self._BREATH_INTERVAL, self._advance_breath
+                BREATH_INTERVAL, self._advance_breath
             )
         elif not should_breathe and self._breath_timer is not None:
             self._breath_timer.stop()
@@ -228,7 +302,7 @@ class SessionRow(Vertical):
 
     def _advance_breath(self) -> None:
         """Advance the breathing animation by one frame."""
-        self._breath_frame = (self._breath_frame + 1) % len(self._BREATH_COLORS)
+        self._breath_frame = (self._breath_frame + 1) % len(BREATH_COLORS)
         try:
             self.query_one(".name", Static).update(self._format_name_text())
         except Exception:

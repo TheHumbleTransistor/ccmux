@@ -9,16 +9,24 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+from textual import events
 
 from ccmux import state
 from ccmux.state import store as state_store
-from textual.widgets import Static
+from ccmux.session_layout import reload_outer_session
+from ccmux.ui.sidebar import sidebar_app as sidebar_app_module
+from ccmux.ui.sidebar import snapshot as snapshot_module
+from ccmux.ui.sidebar.snapshot import SessionSnapshot, aggregate_status, order_groups
+from textual.widgets import Checkbox, Input, OptionList, Static
 
 from ccmux.ui import (
     SidebarApp,
     AboutPanel,
     SessionRow,
     RepoHeader,
+    RepoSessionsList,
+    AddButton,
+    NewSessionPanel,
     write_pid_file,
     remove_pid_file,
     SIDEBAR_PIDS_DIR,
@@ -749,6 +757,7 @@ class TestApplyServerGlobalConfig:
         cmds = [call[0][0] for call in mock_run.call_args_list]
         assert ["tmux", "set-option", "-g", "default-terminal", "tmux-256color"] in cmds
         assert ["tmux", "show-options", "-g", "-v", "terminal-features"] in cmds
+        assert ["tmux", "set-option", "-s", "focus-events", "on"] in cmds
         # No -as append command
         for cmd in cmds:
             assert "-as" not in cmd, f"Unexpected append command: {cmd}"
@@ -985,6 +994,73 @@ class TestEnsureOuterSession:
         ensure_outer_session()
 
         mock_create.assert_not_called()
+
+
+class TestReloadOuterSession:
+    """Tests for reload_outer_session helper."""
+
+    @mock.patch("ccmux.session_layout._send_sigwinch_to_pane")
+    @mock.patch("ccmux.session_layout._rebind_detach_key")
+    @mock.patch("ccmux.session_layout.install_detach_hook")
+    @mock.patch("ccmux.session_layout.install_inner_hook")
+    @mock.patch("ccmux.session_layout.respawn_pane", return_value=True)
+    @mock.patch("ccmux.session_layout.apply_claude_inner_session_config")
+    @mock.patch("ccmux.session_layout.apply_outer_session_config")
+    @mock.patch("ccmux.session_layout.apply_server_global_config")
+    @mock.patch("ccmux.session_layout.create_outer_session")
+    @mock.patch("ccmux.session_layout.tmux_session_exists", return_value=True)
+    def test_reapplies_config_hooks_and_restarts_sidebar(
+        self, mock_exists, mock_create, mock_server_config, mock_outer_config,
+        mock_inner_config, mock_respawn, mock_inner_hook, mock_detach_hook,
+        mock_rebind, mock_sigwinch,
+    ):
+        """With the outer session running, config and hooks are reapplied and only the sidebar pane restarts."""
+        assert reload_outer_session() is True
+
+        mock_create.assert_not_called()
+        mock_server_config.assert_called_once()
+        mock_outer_config.assert_called_once_with("ccmux")
+        mock_inner_config.assert_called_once_with("ccmux-inner")
+        mock_inner_hook.assert_called_once()
+        mock_detach_hook.assert_called_once()
+        mock_rebind.assert_called_once()
+
+        mock_respawn.assert_called_once()
+        target, cmd = mock_respawn.call_args[0]
+        assert target == "ccmux:0.0"
+        assert "ccmux.ui.sidebar" in cmd
+        mock_sigwinch.assert_called_once_with("ccmux:0.0")
+
+    @mock.patch("ccmux.session_layout._send_sigwinch_to_pane")
+    @mock.patch("ccmux.session_layout.install_inner_hook")
+    @mock.patch("ccmux.session_layout.respawn_pane", return_value=False)
+    @mock.patch("ccmux.session_layout.apply_claude_inner_session_config")
+    @mock.patch("ccmux.session_layout.apply_outer_session_config")
+    @mock.patch("ccmux.session_layout.apply_server_global_config")
+    @mock.patch("ccmux.session_layout.tmux_session_exists", return_value=True)
+    def test_respawn_failure_returns_false(
+        self, mock_exists, mock_server_config, mock_outer_config, mock_inner_config,
+        mock_respawn, mock_hook, mock_sigwinch,
+    ):
+        """A failed respawn reports False and skips the resize signal."""
+        assert reload_outer_session() is False
+        mock_sigwinch.assert_not_called()
+
+    @mock.patch("ccmux.session_layout.respawn_pane")
+    @mock.patch("ccmux.session_layout.create_outer_session")
+    @mock.patch("ccmux.session_layout.tmux_session_exists")
+    def test_creates_outer_when_missing(self, mock_exists, mock_create, mock_respawn):
+        """Without an outer session, reload falls back to creating it."""
+        mock_exists.side_effect = [False, True]
+        assert reload_outer_session() is True
+        mock_create.assert_called_once()
+        mock_respawn.assert_not_called()
+
+    @mock.patch("ccmux.session_layout.create_outer_session")
+    @mock.patch("ccmux.session_layout.tmux_session_exists", return_value=False)
+    def test_create_failure_returns_false(self, mock_exists, mock_create):
+        """Reload reports False if the outer session could not be created."""
+        assert reload_outer_session() is False
 
 
 class TestSidebarRendering:
@@ -1238,3 +1314,822 @@ class TestSnapshotOwnershipValidation:
             and str(sess_id) == wid_flags.get("sid", "")
         )
         assert is_active is True
+
+
+class TestOrderGroups:
+    """Tests for order_groups repo group ordering."""
+
+    def test_follows_repo_order(self):
+        grouped = _mock_grouped({"/a": [1], "/b": [2], "/c": [3]})
+        assert list(order_groups(grouped, ["/c", "/a", "/b"])) == ["/c", "/a", "/b"]
+
+    def test_unlisted_repos_keep_order_at_end(self):
+        grouped = _mock_grouped({"/a": [1], "/b": [2], "/c": [3], "/d": [4]})
+        assert list(order_groups(grouped, ["/c"])) == ["/c", "/a", "/b", "/d"]
+
+    def test_empty_order_is_identity(self):
+        grouped = _mock_grouped({"/b": [1], "/a": [2]})
+        assert list(order_groups(grouped, [])) == ["/b", "/a"]
+
+    def test_stale_entries_ignored(self):
+        grouped = _mock_grouped({"/a": [1], "/b": [2]})
+        assert list(order_groups(grouped, ["/gone", "/b", "/a"])) == ["/b", "/a"]
+
+
+class _ListProvider:
+    """Snapshot provider over a mutable list of (session_name, repo_name) pairs."""
+
+    def __init__(self, entries: list[tuple[str, str]]) -> None:
+        self.entries = list(entries)
+        self.alerts: dict[str, str | None] = {}
+
+    async def __call__(self):
+        return [
+            SessionSnapshot(
+                repo, f"/fake/{repo}", name, "worktree", True, False,
+                self.alerts.get(name), session_id=sid,
+            )
+            for sid, (name, repo) in enumerate(self.entries, 1)
+        ]
+
+
+def _group_paths(app) -> list[str]:
+    return [group.repo_path for group in app.query(RepoSessionsList)]
+
+
+def _group(app, repo_path: str):
+    return next(g for g in app.query(RepoSessionsList) if g.repo_path == repo_path)
+
+
+class TestAggregateStatus:
+    """Tests for aggregate_status priority."""
+
+    def test_blocked_beats_everything(self):
+        assert aggregate_status(["idle", "active", "blocked", "deactivated"]) == "blocked"
+
+    def test_active_beats_idle(self):
+        assert aggregate_status(["idle", "active", "deactivated"]) == "active"
+
+    def test_idle_beats_deactivated(self):
+        assert aggregate_status(["deactivated", "idle"]) == "idle"
+
+    def test_all_deactivated(self):
+        assert aggregate_status(["deactivated", "deactivated"]) == "deactivated"
+
+    def test_empty(self):
+        assert aggregate_status([]) == "deactivated"
+
+
+def _toggle_text(group) -> str:
+    return str(group.query_one(RepoHeader).query_one(".toggle", Static).content)
+
+
+def _title_text(group) -> str:
+    return str(group.query_one(RepoHeader).query_one(".title", Static).content)
+
+
+class TestRepoGroupCollapse:
+    """Headless pilot tests for collapsing repo groups via the header arrow and arrow keys."""
+
+    @pytest.fixture
+    def provider(self):
+        return _ListProvider([("fox", "alpha"), ("bear", "alpha"), ("hawk", "beta")])
+
+    @pytest.fixture
+    def app(self, provider):
+        return SidebarApp(snapshot_fn=provider, poll_interval=60.0, on_select=lambda name: None)
+
+    @pytest.mark.asyncio
+    async def test_arrow_click_collapses_without_selecting(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            group = _group(pilot.app, "/fake/alpha")
+            rows = list(group.query(SessionRow))
+            assert len(rows) == 2 and all(row.display for row in rows)
+
+            await pilot.click(group.query_one(".toggle"))
+            await pilot.pause()
+
+            assert group.collapsed and group.has_class("collapsed")
+            assert not group.selected
+            assert not any(row.display for row in rows)
+            assert _toggle_text(group) == "▸"
+            assert _title_text(group) == "[#9e9e9e]●[/] alpha/ [#666666 not bold](2)[/]"
+            assert not _group(pilot.app, "/fake/beta").collapsed
+
+    @pytest.mark.asyncio
+    async def test_second_arrow_click_expands(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            group = _group(pilot.app, "/fake/alpha")
+            await pilot.click(group.query_one(".toggle"))
+            await pilot.pause()
+            await pilot.click(group.query_one(".toggle"))
+            await pilot.pause()
+
+            assert not group.collapsed
+            assert not group.selected
+            assert all(row.display for row in group.query(SessionRow))
+            assert _toggle_text(group) == "▾"
+            assert _title_text(group) == "[#9e9e9e]●[/] alpha/"
+
+    @pytest.mark.asyncio
+    async def test_title_click_selects_without_collapsing(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            group = _group(pilot.app, "/fake/alpha")
+            await pilot.click(group.query_one(".title"))
+            await pilot.pause()
+
+            assert group.selected
+            assert not group.collapsed
+            assert group._blink_timer is not None
+            assert pilot.app._selection_timer is not None
+
+    @pytest.mark.asyncio
+    async def test_second_title_click_deselects(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            group = _group(pilot.app, "/fake/alpha")
+            await pilot.click(group.query_one(".title"))
+            await pilot.pause()
+            assert group.selected
+
+            await pilot.click(group.query_one(".title"))
+            await pilot.pause()
+            assert not group.selected
+            assert not group.collapsed
+            assert group._blink_timer is None
+            assert pilot.app._selection_timer is None
+
+    @pytest.mark.asyncio
+    async def test_left_right_collapse_and_expand_selected(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            group = _group(pilot.app, "/fake/alpha")
+            await pilot.click(group.query_one(".title"))
+            await pilot.pause()
+
+            await pilot.press("left")
+            await pilot.pause()
+            assert group.collapsed
+
+            await pilot.press("right")
+            await pilot.pause()
+            assert not group.collapsed
+
+    @pytest.mark.asyncio
+    async def test_collapsed_state_survives_rebuild(self, app, provider):
+        async with app.run_test(size=(80, 60)) as pilot:
+            await pilot.click(_group(pilot.app, "/fake/alpha").query_one(".toggle"))
+            await pilot.pause()
+
+            provider.entries.append(("wolf", "beta"))
+            await pilot.app._refresh_sessions(caller="test")
+            await pilot.pause()
+
+            group = _group(pilot.app, "/fake/alpha")
+            assert group.collapsed
+            assert not any(row.display for row in group.query(SessionRow))
+            assert pilot.app.query_one("#sess-wolf", SessionRow).display
+
+    @pytest.mark.asyncio
+    async def test_collapsed_header_reflects_blocker_alert(self, app, provider):
+        async with app.run_test(size=(80, 60)) as pilot:
+            group = _group(pilot.app, "/fake/alpha")
+            await pilot.click(group.query_one(".toggle"))
+            await pilot.pause()
+            assert not group.has_class("blocker-alert")
+
+            provider.alerts["fox"] = "bell"
+            await pilot.app._refresh_sessions(caller="test")
+            await pilot.pause()
+            assert group.has_class("blocker-alert")
+            assert _title_text(group).startswith("[#d70000]●[/] alpha/")
+
+            await pilot.click(group.query_one(".toggle"))
+            await pilot.pause()
+            assert not group.has_class("blocker-alert")
+            assert _title_text(group) == "[#9e9e9e]●[/] alpha/"
+
+    @pytest.mark.asyncio
+    async def test_header_dot_reflects_group_status_only_when_collapsed(self, app, provider):
+        async with app.run_test(size=(80, 60)) as pilot:
+            group = _group(pilot.app, "/fake/alpha")
+            assert _title_text(group) == "[#9e9e9e]●[/] alpha/"
+
+            provider.alerts["fox"] = "activity"
+            await pilot.app._refresh_sessions(caller="test")
+            await pilot.pause()
+            assert group._breath_timer is None
+            assert _title_text(group) == "[#9e9e9e]●[/] alpha/"
+
+            await pilot.click(group.query_one(".toggle"))
+            await pilot.pause()
+            assert group._breath_timer is not None
+            assert _title_text(group).startswith("[")
+            assert "●[/] alpha/" in _title_text(group)
+
+            provider.alerts["fox"] = "bell"
+            await pilot.app._refresh_sessions(caller="test")
+            await pilot.pause()
+            assert group._breath_timer is None
+            assert _title_text(group) == "[#d70000]●[/] alpha/ [#666666 not bold](2)[/]"
+
+            await pilot.click(group.query_one(".toggle"))
+            await pilot.pause()
+            assert _title_text(group) == "[#9e9e9e]●[/] alpha/"
+
+    @pytest.mark.asyncio
+    async def test_selection_times_out(self, app, monkeypatch):
+        monkeypatch.setattr(sidebar_app_module, "SELECTION_INACTIVITY_TIMEOUT", 0.8)
+        async with app.run_test(size=(80, 60)) as pilot:
+            group = _group(pilot.app, "/fake/alpha")
+            await pilot.click(group.query_one(".title"))
+            await pilot.pause()
+            assert group.selected
+
+            await pilot.pause(1.5)
+            assert not group.selected
+            assert group._blink_timer is None
+            assert pilot.app._selection_timer is None
+
+    @pytest.mark.asyncio
+    async def test_keyboard_activity_resets_timeout(self, app, monkeypatch):
+        monkeypatch.setattr(sidebar_app_module, "SELECTION_INACTIVITY_TIMEOUT", 1.0)
+        async with app.run_test(size=(80, 60)) as pilot:
+            group = _group(pilot.app, "/fake/alpha")
+            await pilot.click(group.query_one(".title"))
+            await pilot.pause(0.5)
+            await pilot.press("down")
+            await pilot.pause(0.8)
+            assert group.selected
+
+            await pilot.pause(1.2)
+            assert not group.selected
+
+
+class TestRepoGroupReorder:
+    """Headless pilot tests for reordering repo groups with up/down arrows."""
+
+    @pytest.fixture
+    def provider(self):
+        return _ListProvider([("fox", "alpha"), ("bear", "beta"), ("hawk", "gamma")])
+
+    @pytest.fixture
+    def app(self, provider):
+        return SidebarApp(snapshot_fn=provider, poll_interval=60.0, on_select=lambda name: None)
+
+    @pytest.mark.asyncio
+    async def test_down_and_up_move_selected_group(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            assert _group_paths(pilot.app) == ["/fake/alpha", "/fake/beta", "/fake/gamma"]
+            await pilot.click(_group(pilot.app, "/fake/alpha").query_one(".title"))
+            await pilot.pause()
+
+            await pilot.press("down")
+            await pilot.pause()
+            assert _group_paths(pilot.app) == ["/fake/beta", "/fake/alpha", "/fake/gamma"]
+
+            await pilot.press("down")
+            await pilot.pause()
+            assert _group_paths(pilot.app) == ["/fake/beta", "/fake/gamma", "/fake/alpha"]
+
+            await pilot.press("down")
+            await pilot.pause()
+            assert _group_paths(pilot.app) == ["/fake/beta", "/fake/gamma", "/fake/alpha"]
+
+            await pilot.press("up")
+            await pilot.pause()
+            assert _group_paths(pilot.app) == ["/fake/beta", "/fake/alpha", "/fake/gamma"]
+            assert _group(pilot.app, "/fake/alpha").selected
+
+    @pytest.mark.asyncio
+    async def test_arrows_without_selection_are_noops(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            await pilot.press("down")
+            await pilot.press("up")
+            await pilot.pause()
+            assert _group_paths(pilot.app) == ["/fake/alpha", "/fake/beta", "/fake/gamma"]
+
+    @pytest.mark.asyncio
+    async def test_escape_clears_selection(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            group = _group(pilot.app, "/fake/alpha")
+            await pilot.click(group.query_one(".title"))
+            await pilot.pause()
+            assert group.selected
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not group.selected
+
+            await pilot.press("down")
+            await pilot.pause()
+            assert _group_paths(pilot.app) == ["/fake/alpha", "/fake/beta", "/fake/gamma"]
+
+    @pytest.mark.asyncio
+    async def test_click_elsewhere_clears_selection(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            group = _group(pilot.app, "/fake/alpha")
+            await pilot.click(group.query_one(".title"))
+            await pilot.pause()
+            assert group.selected
+
+            await pilot.click("#sess-hawk")
+            await pilot.pause()
+            assert not group.selected
+
+    @pytest.mark.asyncio
+    async def test_losing_focus_clears_selection(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            group = _group(pilot.app, "/fake/alpha")
+            await pilot.click(group.query_one(".title"))
+            await pilot.pause()
+            assert group.selected
+
+            pilot.app.post_message(events.AppBlur())
+            await pilot.pause()
+            assert not group.selected
+            assert group._blink_timer is None
+            assert pilot.app._selection_timer is None
+
+            await pilot.press("down")
+            await pilot.pause()
+            assert _group_paths(pilot.app) == ["/fake/alpha", "/fake/beta", "/fake/gamma"]
+
+    @pytest.mark.asyncio
+    async def test_clicking_another_title_moves_selection(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            alpha = _group(pilot.app, "/fake/alpha")
+            beta = _group(pilot.app, "/fake/beta")
+            await pilot.click(alpha.query_one(".title"))
+            await pilot.pause()
+            await pilot.click(beta.query_one(".title"))
+            await pilot.pause()
+
+            assert beta.selected
+            assert not alpha.selected
+            assert alpha._blink_timer is None
+            assert not alpha.collapsed and not beta.collapsed
+
+    @pytest.mark.asyncio
+    async def test_arrow_click_keeps_selection(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            alpha = _group(pilot.app, "/fake/alpha")
+            beta = _group(pilot.app, "/fake/beta")
+            await pilot.click(alpha.query_one(".title"))
+            await pilot.pause()
+            await pilot.click(beta.query_one(".toggle"))
+            await pilot.pause()
+
+            assert alpha.selected
+            assert beta.collapsed and not beta.selected
+
+    @pytest.mark.asyncio
+    async def test_order_survives_rebuild(self, app, provider):
+        async with app.run_test(size=(80, 60)) as pilot:
+            await pilot.click(_group(pilot.app, "/fake/alpha").query_one(".title"))
+            await pilot.pause()
+            await pilot.press("down")
+            await pilot.pause()
+
+            provider.entries.append(("wolf", "delta"))
+            await pilot.app._refresh_sessions(caller="test")
+            await pilot.pause()
+            assert _group_paths(pilot.app) == [
+                "/fake/beta", "/fake/alpha", "/fake/gamma", "/fake/delta",
+            ]
+
+
+class TestSidebarPrefsPersistence:
+    """Collapsed state and group order persist in state.json when persist_prefs is set."""
+
+    @pytest.mark.asyncio
+    async def test_prefs_saved_and_restored(self, temp_state_dir):
+        provider = _ListProvider([("fox", "alpha"), ("bear", "beta")])
+        app = SidebarApp(snapshot_fn=provider, poll_interval=60.0, persist_prefs=True)
+        async with app.run_test(size=(80, 60)) as pilot:
+            alpha = _group(pilot.app, "/fake/alpha")
+            await pilot.click(alpha.query_one(".toggle"))
+            await pilot.pause()
+            await pilot.click(alpha.query_one(".title"))
+            await pilot.pause()
+            await pilot.press("down")
+            await pilot.pause()
+
+        assert state.get_sidebar_prefs() == {
+            "repo_order": ["/fake/beta", "/fake/alpha"],
+            "collapsed_repos": ["/fake/alpha"],
+        }
+
+        app2 = SidebarApp(snapshot_fn=provider, poll_interval=60.0, persist_prefs=True)
+        async with app2.run_test(size=(80, 60)) as pilot:
+            assert _group_paths(pilot.app) == ["/fake/beta", "/fake/alpha"]
+            assert _group(pilot.app, "/fake/alpha").collapsed
+            assert not _group(pilot.app, "/fake/beta").collapsed
+
+    @pytest.mark.asyncio
+    async def test_no_persistence_by_default(self, temp_state_dir):
+        provider = _ListProvider([("fox", "alpha"), ("bear", "beta")])
+        app = SidebarApp(snapshot_fn=provider, poll_interval=60.0)
+        async with app.run_test(size=(80, 60)) as pilot:
+            await pilot.click(_group(pilot.app, "/fake/alpha").query_one(".title"))
+            await pilot.pause()
+            await pilot.press("down")
+            await pilot.pause()
+            assert _group_paths(pilot.app) == ["/fake/beta", "/fake/alpha"]
+
+        assert not (temp_state_dir / "state.json").exists()
+
+
+class _Runner:
+    """Fake ccmux CLI runner that records the arguments it is asked to run."""
+
+    def __init__(self, returncode: int = 0, output: str = "") -> None:
+        self.calls: list[list[str]] = []
+        self.returncode = returncode
+        self.output = output
+
+    async def __call__(self, args: list[str]) -> tuple[int, str]:
+        self.calls.append(list(args))
+        return self.returncode, self.output
+
+
+def _workspace(tmp_path) -> Path:
+    ws = tmp_path / "ws"
+    for name in ("alpha", "alpine", "beta"):
+        (ws / name / ".git").mkdir(parents=True)
+    return ws
+
+
+class TestNewSessionPanel:
+    """Headless pilot tests for the "+ new session" panel."""
+
+    @pytest.fixture
+    def ws(self, tmp_path):
+        return _workspace(tmp_path)
+
+    @pytest.fixture
+    def runner(self):
+        return _Runner()
+
+    def _make_app(self, ws, runner):
+        async def provider():
+            return [SessionSnapshot("alpha", str(ws / "alpha"), "fox", "main", True, False, None, session_id=1)]
+
+        return SidebarApp(
+            snapshot_fn=provider, poll_interval=60.0, on_select=lambda name: None,
+            cli_runner=runner, workspace_dirs_fn=lambda: [ws],
+        )
+
+    @pytest.fixture
+    def app(self, ws, runner):
+        return self._make_app(ws, runner)
+
+    async def _open(self, pilot):
+        await pilot.click(offset=(40, 50))
+        await pilot.pause(0.5)
+        await pilot.click("#add-button")
+        await pilot.pause()
+
+    @pytest.mark.asyncio
+    async def test_button_opens_panel_and_back_closes(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            await self._open(pilot)
+            assert pilot.app.query_one("#new-session-panel").display
+            assert not pilot.app.query_one("#instance-list").display
+            assert not pilot.app.query_one(AddButton).shown
+            assert pilot.app.query_one(NewSessionPanel).mode is None
+
+            await pilot.click("#new-back")
+            await pilot.pause()
+            assert not pilot.app.query_one("#new-session-panel").display
+            assert pilot.app.query_one("#instance-list").display
+            assert not pilot.app.query_one(AddButton).shown
+
+    @pytest.mark.asyncio
+    async def test_existing_repo_filters_and_submits(self, app, runner, ws):
+        async with app.run_test(size=(80, 60)) as pilot:
+            await self._open(pilot)
+            await pilot.press("enter")
+            await pilot.pause()
+            panel = pilot.app.query_one(NewSessionPanel)
+            assert panel.mode == "existing"
+            choices = pilot.app.query_one("#new-choices", OptionList)
+            assert choices.option_count == 3
+
+            await pilot.press(*"alp")
+            await pilot.pause()
+            assert choices.option_count == 2
+
+            await pilot.press("down")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert runner.calls == [["new", str(ws / "alpine"), "-y"]]
+            assert not pilot.app.query_one("#new-session-panel").display
+            assert pilot.app.query_one("#instance-list").display
+            assert pilot.app.focused is None
+
+    @pytest.mark.asyncio
+    async def test_shallow_checkbox_adds_flag(self, app, runner, ws):
+        async with app.run_test(size=(80, 60)) as pilot:
+            await self._open(pilot)
+            await pilot.press("enter")
+            await pilot.pause()
+            pilot.app.query_one("#new-shallow", Checkbox).value = True
+            await pilot.click("#new-choices")
+            await pilot.pause()
+            assert runner.calls == [["new", str(ws / "alpha"), "-y", "-s"]]
+
+    @pytest.mark.asyncio
+    async def test_typed_path_wins_over_list(self, app, runner, ws):
+        async with app.run_test(size=(80, 60)) as pilot:
+            await self._open(pilot)
+            await pilot.press("enter")
+            await pilot.pause()
+            pilot.app.query_one("#new-input", Input).value = str(ws / "beta")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert runner.calls == [["new", str(ws / "beta"), "-y"]]
+
+    @pytest.mark.asyncio
+    async def test_clone_mode_submits_clone_command(self, app, runner, ws):
+        async with app.run_test(size=(80, 60)) as pilot:
+            await self._open(pilot)
+            await pilot.press("down", "enter")
+            await pilot.pause()
+            assert pilot.app.query_one(NewSessionPanel).mode == "clone"
+            pilot.app.query_one("#new-input", Input).value = "https://x/org/proj.git"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert runner.calls == [["clone", "https://x/org/proj.git", "--into", str(ws), "-y"]]
+
+    @pytest.mark.asyncio
+    async def test_new_project_mode_submits_init_command(self, app, runner, ws):
+        async with app.run_test(size=(80, 60)) as pilot:
+            await self._open(pilot)
+            await pilot.press("down", "down", "enter")
+            await pilot.pause()
+            assert pilot.app.query_one(NewSessionPanel).mode == "new"
+            await pilot.press(*"proj")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert runner.calls == [["new", str(ws / "proj"), "--init", "-y"]]
+
+    @pytest.mark.asyncio
+    async def test_failure_shows_error_and_keeps_panel_open(self, ws):
+        runner = _Runner(returncode=1, output="Creating...\nError: boom\n")
+        app = self._make_app(ws, runner)
+        async with app.run_test(size=(80, 60)) as pilot:
+            await self._open(pilot)
+            await pilot.press("enter")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert len(runner.calls) == 1
+            panel = pilot.app.query_one(NewSessionPanel)
+            assert pilot.app.query_one("#new-session-panel").display
+            assert not panel.busy
+            assert "Error: boom" in str(pilot.app.query_one("#new-status", Static).content)
+
+    @pytest.mark.asyncio
+    async def test_escape_steps_back_then_closes(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            await self._open(pilot)
+            await pilot.press("enter")
+            await pilot.pause()
+            panel = pilot.app.query_one(NewSessionPanel)
+            assert panel.mode == "existing"
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert panel.mode is None
+            assert pilot.app.query_one("#new-session-panel").display
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not pilot.app.query_one("#new-session-panel").display
+            assert pilot.app.query_one("#instance-list").display
+
+    @pytest.mark.asyncio
+    async def test_add_bar_reveals_on_empty_click_and_hides_elsewhere(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            button = pilot.app.query_one(AddButton)
+            assert not button.shown
+
+            await pilot.click(offset=(40, 50))
+            await pilot.pause(0.5)
+            assert button.shown
+            assert button.region.height == 3
+            assert button.region.bottom == pilot.app.screen.region.bottom
+
+            await pilot.click("#sess-fox")
+            await pilot.pause()
+            assert not button.shown
+
+            await pilot.click(offset=(40, 50))
+            await pilot.pause(0.5)
+            assert button.shown
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not button.shown
+
+            await pilot.click(offset=(40, 50))
+            await pilot.pause(0.5)
+            await pilot.click("#title")
+            await pilot.pause()
+            assert not button.shown
+
+    @pytest.mark.asyncio
+    async def test_add_bar_ignores_gaps_above_and_between_groups(self, runner, ws):
+        async def provider():
+            return [
+                SessionSnapshot("alpha", str(ws / "alpha"), "fox", "main", True, False, None, session_id=1),
+                SessionSnapshot("beta", str(ws / "beta"), "hawk", "main", True, False, None, session_id=2),
+            ]
+
+        app = SidebarApp(
+            snapshot_fn=provider, poll_interval=60.0, on_select=lambda name: None,
+            cli_runner=runner, workspace_dirs_fn=lambda: [ws],
+        )
+        async with app.run_test(size=(80, 60)) as pilot:
+            button = pilot.app.query_one(AddButton)
+            alpha = _group(pilot.app, str(ws / "alpha"))
+            listing = pilot.app.query_one("#instance-list")
+
+            await pilot.click(offset=(40, listing.region.y - 1))
+            await pilot.pause(0.5)
+            assert not button.shown
+
+            await pilot.click(offset=(40, alpha.region.bottom))
+            await pilot.pause(0.5)
+            assert not button.shown
+
+            await pilot.click(offset=(40, listing.region.bottom + 1))
+            await pilot.pause(0.5)
+            assert button.shown
+
+    @pytest.mark.asyncio
+    async def test_add_bar_hides_when_sidebar_loses_focus(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            button = pilot.app.query_one(AddButton)
+            await pilot.click(offset=(40, 50))
+            await pilot.pause(0.5)
+            assert button.shown
+
+            pilot.app.post_message(events.AppBlur())
+            await pilot.pause()
+            assert not button.shown
+
+
+class TestCountUncommittedChanges:
+    @mock.patch("ccmux.ui.sidebar.snapshot.subprocess.run")
+    def test_counts_status_lines(self, mock_run):
+        mock_run.return_value = mock.Mock(stdout=" M a.py\n?? new.txt\n\n")
+        assert snapshot_module.count_uncommitted_changes("/repo/wt") == 2
+        assert mock_run.call_args[0][0] == ["git", "-C", "/repo/wt", "status", "--porcelain"]
+
+    @mock.patch("ccmux.ui.sidebar.snapshot.subprocess.run", side_effect=subprocess.CalledProcessError(128, "git"))
+    def test_failure_is_none(self, mock_run):
+        assert snapshot_module.count_uncommitted_changes("/nope") is None
+
+
+class TestSessionRemoval:
+    """Pilot tests for the slide-in Remove box on a selected repo group's session rows."""
+
+    @pytest.fixture
+    def runner(self):
+        return _Runner()
+
+    def _make_app(self, runner):
+        async def provider():
+            return [
+                SessionSnapshot("alpha", "/fake/alpha", "fox", "main", True, False, None,
+                                session_id=1, session_path="/fake/alpha"),
+                SessionSnapshot("alpha", "/fake/alpha", "bear", "worktree", True, False, None,
+                                session_id=2, session_path="/fake/alpha/.ccmux/worktrees/bear"),
+                SessionSnapshot("beta", "/fake/beta", "hawk", "worktree", True, False, None,
+                                session_id=3, session_path="/fake/beta/.ccmux/worktrees/hawk"),
+            ]
+
+        return SidebarApp(snapshot_fn=provider, poll_interval=60.0, on_select=lambda name: None, cli_runner=runner)
+
+    @pytest.fixture
+    def app(self, runner):
+        return self._make_app(runner)
+
+    async def _select(self, pilot, repo_path):
+        await pilot.click(_group(pilot.app, repo_path).query_one(".title"))
+        await pilot.pause(0.5)
+
+    def _row(self, pilot, name):
+        return pilot.app.query_one(f"#sess-{name}", SessionRow)
+
+    async def _click_remove(self, pilot, name):
+        await pilot.click(self._row(pilot, name).query_one(".remove"))
+        await pilot.pause()
+
+    @pytest.mark.asyncio
+    async def test_remove_boxes_follow_selection(self, app):
+        async with app.run_test(size=(80, 60)) as pilot:
+            assert not self._row(pilot, "fox").remove_shown
+            await self._select(pilot, "/fake/alpha")
+            assert self._row(pilot, "fox").remove_shown
+            assert self._row(pilot, "bear").remove_shown
+            assert not self._row(pilot, "hawk").remove_shown
+            assert self._row(pilot, "fox").size.height == 4
+            box = self._row(pilot, "fox").query_one(".remove")
+            assert box.region.height == 4
+            assert box.region.right == self._row(pilot, "fox").region.right
+            name_line = self._row(pilot, "fox").query_one(".line2")
+            assert name_line.region.right == self._row(pilot, "fox").region.right - 1
+
+            await pilot.press("escape")
+            await pilot.pause(0.5)
+            assert not self._row(pilot, "fox").remove_shown
+            assert not self._row(pilot, "bear").remove_shown
+
+    @pytest.mark.asyncio
+    async def test_clean_worktree_removes_immediately(self, app, runner, monkeypatch):
+        monkeypatch.setattr(snapshot_module, "count_uncommitted_changes", lambda path: 0)
+        async with app.run_test(size=(80, 60)) as pilot:
+            await self._select(pilot, "/fake/alpha")
+            await self._click_remove(pilot, "bear")
+            assert runner.calls == [["remove", "bear", "-y"]]
+            assert not self._row(pilot, "bear").remove_pending
+            assert _group(pilot.app, "/fake/alpha").selected
+
+    @pytest.mark.asyncio
+    async def test_main_session_skips_the_check(self, app, runner, monkeypatch):
+        def boom(path):
+            raise AssertionError("main sessions should not be checked")
+
+        monkeypatch.setattr(snapshot_module, "count_uncommitted_changes", boom)
+        async with app.run_test(size=(80, 60)) as pilot:
+            await self._select(pilot, "/fake/alpha")
+            await self._click_remove(pilot, "fox")
+            assert runner.calls == [["remove", "fox", "-y"]]
+
+    @pytest.mark.asyncio
+    async def test_dirty_worktree_asks_first(self, app, runner, monkeypatch):
+        monkeypatch.setattr(snapshot_module, "count_uncommitted_changes", lambda path: 3)
+        async with app.run_test(size=(80, 60)) as pilot:
+            await self._select(pilot, "/fake/alpha")
+            row = self._row(pilot, "bear")
+            await self._click_remove(pilot, "bear")
+            assert row.remove_pending
+            assert "3 uncommitted changes" in str(row.query_one(".remove", Static).content)
+            assert runner.calls == []
+
+            await pilot.press("escape")
+            await pilot.pause(0.5)
+            assert not row.remove_pending
+            assert not row.remove_shown
+            assert runner.calls == []
+
+            await self._select(pilot, "/fake/alpha")
+            await self._click_remove(pilot, "bear")
+            assert row.remove_pending
+            await self._click_remove(pilot, "bear")
+            assert runner.calls == [["remove", "bear", "-y"]]
+
+    @pytest.mark.asyncio
+    async def test_unknown_status_asks(self, app, runner, monkeypatch):
+        monkeypatch.setattr(snapshot_module, "count_uncommitted_changes", lambda path: None)
+        async with app.run_test(size=(80, 60)) as pilot:
+            await self._select(pilot, "/fake/alpha")
+            row = self._row(pilot, "bear")
+            await self._click_remove(pilot, "bear")
+            assert row.remove_pending
+            assert "Could not check" in str(row.query_one(".remove", Static).content)
+            assert runner.calls == []
+
+    @pytest.mark.asyncio
+    async def test_failed_remove_shows_error(self, monkeypatch):
+        runner = _Runner(returncode=1, output="Removing...\nError: nope\n")
+        app = self._make_app(runner)
+        monkeypatch.setattr(snapshot_module, "count_uncommitted_changes", lambda path: 0)
+        async with app.run_test(size=(80, 60)) as pilot:
+            await self._select(pilot, "/fake/alpha")
+            row = self._row(pilot, "bear")
+            await self._click_remove(pilot, "bear")
+            assert len(runner.calls) == 1
+            assert row.remove_pending
+            assert "Error: nope" in str(row.query_one(".remove", Static).content)
+
+    @pytest.mark.asyncio
+    async def test_pending_confirmation_keeps_selection_alive(self, app, monkeypatch):
+        monkeypatch.setattr(snapshot_module, "count_uncommitted_changes", lambda path: 1)
+        monkeypatch.setattr(sidebar_app_module, "SELECTION_INACTIVITY_TIMEOUT", 1.5)
+        async with app.run_test(size=(80, 60)) as pilot:
+            await self._select(pilot, "/fake/alpha")
+            row = self._row(pilot, "bear")
+            await self._click_remove(pilot, "bear")
+            assert row.remove_pending
+
+            await pilot.pause(2.5)
+            assert _group(pilot.app, "/fake/alpha").selected
+            assert row.remove_pending
+
+            await pilot.press("escape")
+            await pilot.pause(0.5)
+            assert not _group(pilot.app, "/fake/alpha").selected
+            assert not row.remove_shown

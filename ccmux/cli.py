@@ -7,7 +7,7 @@ from typing import Annotated, Optional
 
 import cyclopts
 from cyclopts import Parameter
-from rich.prompt import Confirm
+from rich.prompt import Prompt
 
 from ccmux import __version__
 from ccmux.display import console
@@ -18,6 +18,7 @@ from ccmux.session_ops import (
     do_detach,
     do_reload,
     do_session_activate,
+    do_session_clone,
     do_session_deactivate,
     do_session_info,
     do_session_init,
@@ -63,9 +64,21 @@ def session_new(
     worktree: Annotated[bool, Parameter(name=["-w", "--worktree"])] = False,
     shallow: Annotated[bool, Parameter(name=["-s", "--shallow"])] = False,
     yes: Annotated[bool, Parameter(name=["-y", "--yes"], negative="")] = False,
+    init: Annotated[bool, Parameter(name=["--init"], negative="")] = False,
 ) -> None:
-    """Create a new Claude Code session in main repo or as a git worktree."""
-    do_session_new(name=name, worktree=worktree, shallow=shallow, yes=yes, path=path)
+    """Create a new Claude Code session in main repo or as a git worktree (--init first creates an empty repo at PATH)."""
+    do_session_new(name=name, worktree=worktree, shallow=shallow, yes=yes, path=path, init=init)
+
+
+@app.command(name="clone")
+def session_clone(
+    url: str,
+    *,
+    into: Annotated[Optional[str], Parameter(name=["--into"])] = None,
+    yes: Annotated[bool, Parameter(name=["-y", "--yes"], negative="")] = False,
+) -> None:
+    """Clone a repository into a workspace directory and create a session for it."""
+    do_session_clone(url=url, into=into, yes=yes)
 
 
 @app.command(name="list")
@@ -167,7 +180,7 @@ def detach(
 
 @app.command(name="reload")
 def reload() -> None:
-    """Reload the workspace UI (kills and recreates the outer tmux session)."""
+    """Restart the sidebar and reapply tmux hooks in place (Claude Code sessions keep running)."""
     do_reload()
 
 
@@ -194,7 +207,7 @@ def main():
         console.print("\nFor more info: https://docs.anthropic.com/en/docs/claude-code")
         sys.exit(1)
 
-    if stale_sessions_running():
+    if stale_sessions_running() and sys.argv[1:2] != ["reload"]:
         stored = get_tmux_session_version()
         console.print()
         if stored:
@@ -211,11 +224,23 @@ def main():
             "The running workspace uses outdated hooks and may behave unexpectedly."
         )
         console.print(
-            "Killing them is safe — sessions will be recreated on "
+            "[bold]reload[/bold] restarts the sidebar and reapplies hooks in place; "
+            "Claude Code sessions keep running.\n"
+            "[bold]shutdown[/bold] kills the workspace; sessions are recreated on "
             "[bold]ccmux new[/bold] / [bold]ccmux activate[/bold].\n"
         )
 
-        if Confirm.ask("Shut down the stale workspace?", default=True):
+        choice = Prompt.ask(
+            "What would you like to do?",
+            choices=["reload", "shutdown", "keep"],
+            default="reload",
+        )
+        if choice == "reload":
+            try:
+                do_reload()
+            except CcmuxError as e:
+                console.print(f"[red]Error:[/red] {e}")
+        elif choice == "shutdown":
             kill_all_ccmux_sessions(OUTER_SESSION, OUTER_SESSION, INNER_SESSION, BASH_SESSION)
             console.print(
                 "[green]Done.[/green] Run [bold]ccmux new[/bold] or "

@@ -47,13 +47,30 @@ ccmux             # auto-creates a session for the current directory or attaches
 ccmux new         # create a new session from the current directory's repo
 ```
 
+## Sidebar
+
+| Action | Effect |
+|--------|--------|
+| Click a session | Switch to it |
+| Double-click a session | Edit its note |
+| Click the arrow on a repo header | Collapse or expand the group |
+| Click a repo name | Select the group; click again to deselect (highlight blinks, clears after 10 s idle) |
+| `↑` / `↓` | Move the selected group up or down |
+| `←` / `→` | Collapse / expand the selected group |
+| `Esc` | Clear the selection |
+| Remove box on a selected group's sessions | Slides in from the right; removes that session, asking first if a worktree has uncommitted changes |
+| Click the empty space below the sessions | Reveal the `Add +` bar, which opens a repo from your workspace directories, clones a URL, or starts a new project |
+
+Group order and collapsed state are remembered across restarts.
+
 ## Commands
 
 | Command | Description |
 |---------|-------------|
 | *(default)* | Auto-attach to existing session or create one |
-| `new [NAME]` | Create a new session (add `-w` for worktree) |
+| `new [PATH]` | Create a new session (add `-w` for worktree, `--init` to create a new repo at PATH) |
 | `list` | List all sessions with status and branch info |
+| `clone URL` | Clone a repo into a workspace directory (`--into DIR`) and create a session |
 | `attach` | Attach to the ccmux tmux session |
 | `activate [NAME]` | Reopen Claude Code in a session's tmux window, continuing its most recent conversation |
 | `deactivate [NAME]` | Close tmux window (keeps session) |
@@ -62,6 +79,21 @@ ccmux new         # create a new session from the current directory's repo
 | `kill` | Kill entire ccmux session |
 | `which` | Print current session name (useful for scripting) |
 | `detach` | Detach from tmux |
+| `reload` | Restart the sidebar and reapply tmux hooks in place after upgrading ccmux |
+
+## Workspace Directories
+
+The sidebar's `Add +` button looks for repositories one level under your
+workspace directories. Set them in `~/.ccmux/config.toml`:
+
+```toml
+[sidebar]
+workspace_dirs = ["~/work", "~/Git_Repos"]
+```
+
+Without this setting, the parent directories of repos that already have sessions
+are searched. `ccmux clone` uses the same list when `--into` is omitted and exactly
+one directory is configured.
 
 ## Worktree Configuration
 

@@ -6,6 +6,7 @@ import re
 import subprocess
 import time
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +35,7 @@ class SessionSnapshot:
     activity_ts: float = 0.0
     note: str = ""
     is_shallow: bool = False
+    session_path: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +45,18 @@ class DerivedSessionState:
     snapshot: SessionSnapshot
     status: str  # "deactivated" | "idle" | "blocked" | "active"
     has_blocker_alert: bool
+
+
+_STATUS_PRIORITY = ("blocked", "active", "idle", "deactivated")
+
+
+def aggregate_status(statuses: Iterable[str]) -> str:
+    """Return the most urgent status present: blocked > active > idle > deactivated."""
+    present = set(statuses)
+    for status in _STATUS_PRIORITY:
+        if status in present:
+            return status
+    return "deactivated"
 
 
 def group_by_repo(
@@ -57,6 +71,16 @@ def group_by_repo(
             key=lambda d: (d.snapshot.session_type != "main", d.snapshot.session_id),
         )
     return repos
+
+
+def order_groups(
+    grouped: dict[str, list[DerivedSessionState]],
+    repo_order: list[str],
+) -> dict[str, list[DerivedSessionState]]:
+    """Reorder repo groups to follow repo_order; unlisted repos keep their order at the end."""
+    rank = {path: i for i, path in enumerate(repo_order)}
+    unranked = len(rank)
+    return dict(sorted(grouped.items(), key=lambda item: rank.get(item[0], unranked)))
 
 
 def build_repo_display_names(
@@ -93,6 +117,18 @@ def resolve_alert_state(flags: dict | None) -> str | None:
     if flags.get("recently_active"):
         return "activity"
     return None
+
+
+def count_uncommitted_changes(session_path: str) -> int | None:
+    """Number of changed or untracked files in session_path, or None if git cannot tell."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", session_path, "status", "--porcelain"],
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    return sum(1 for line in result.stdout.splitlines() if line.strip())
 
 
 async def get_current_window_id() -> str | None:
@@ -273,5 +309,6 @@ async def build_snapshot() -> list[SessionSnapshot]:
             activity_ts=activity_ts,
             note=sess.note or "",
             is_shallow=sess.is_shallow,
+            session_path=sess.session_path,
         ))
     return snapshot
