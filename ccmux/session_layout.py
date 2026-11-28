@@ -119,8 +119,11 @@ if [ -n "$WIN" ]; then
     fi
 fi
 for f in "$HOME/.ccmux/sidebar_pids"/*.pid; do
-    [ -f "$f" ] && kill -USR1 "$(cat "$f")" 2>/dev/null
+    [ -f "$f" ] || continue
+    # A sidebar killed without cleanup leaves its pid file: drop it rather than fail the hook.
+    kill -USR1 "$(cat "$f")" 2>/dev/null || rm -f "$f"
 done
+exit 0   # tmux shows "returned 1" in the active pane for any non-zero exit
 """
 
 

@@ -228,3 +228,18 @@ def test_resize_hook_waits_to_settle_but_focus_does_not(outer):
     assert "window-resized" in resized and "layout-sync --settle" in resized
     focus_line = next(l for l in resized.splitlines() if l.startswith("pane-focus-in"))
     assert "--settle" not in focus_line
+
+
+def test_notify_hook_survives_stale_sidebar_pid_files(tmp_path, monkeypatch):
+    # Regression: a dead sidebar's pid file made notify-sidebar.sh exit 1, and tmux printed
+    # "'…notify-sidebar.sh' returned 1" into the active pane on every window switch.
+    import os, subprocess
+    home = tmp_path / "home"
+    pids = home / ".ccmux" / "sidebar_pids"
+    pids.mkdir(parents=True)
+    dead = pids / "999999.pid"
+    dead.write_text("999999")
+    script = tmp_path / "notify.sh"
+    script.write_text(session_layout._build_hook_script())
+    p = subprocess.run(["sh", str(script)], env={**os.environ, "HOME": str(home)}, capture_output=True)
+    assert p.returncode == 0 and not dead.exists()
