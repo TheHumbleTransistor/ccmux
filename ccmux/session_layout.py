@@ -221,8 +221,12 @@ def install_layout_hook() -> None:
 
 
 def restart_sidebar() -> bool:
-    """Respawn the sidebar pane in place. Returns False if the respawn failed."""
-    target = f"{OUTER_SESSION}:0.0"
+    """Respawn the sidebar pane in place. Returns False if the respawn failed.
+
+    The sidebar isn't always pane 0: the compact layout moves it to the bottom. Find it by
+    what it runs; pane 0 is only the fallback (during creation it holds a placeholder).
+    """
+    target = _find_sidebar_pane(f"{OUTER_SESSION}:0") or f"{OUTER_SESSION}:0.0"
     if not respawn_pane(target, _sidebar_command()):
         return False
     _send_sigwinch_to_pane(target)
@@ -242,7 +246,9 @@ def reload_outer_session() -> bool:
     apply_outer_session_config(OUTER_SESSION)
     apply_claude_inner_session_config(INNER_SESSION)
     _install_outer_hooks()
-    return restart_sidebar()
+    ok = restart_sidebar()
+    sync_layout()   # fit the layout to the current size now, not only on the next resize
+    return ok
 
 
 def create_outer_session() -> None:

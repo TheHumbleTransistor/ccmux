@@ -32,7 +32,7 @@ def outer(tmp_path, monkeypatch):
     tmux("new-session", "-d", "-s", BASH_SESSION, "-x", "160", "-y", "45", "sleep 600")
     tmux("new-session", "-d", "-s", OUTER_SESSION, "-x", "160", "-y", "45", "sleep 600 # ccmux.ui.sidebar")
     tmux("split-window", "-t", f"{OUTER_SESSION}:0.0", "-v", "-l", "4", session_layout._bash_attach_command())
-    tmux("split-window", "-t", f"{OUTER_SESSION}:0.0", "-h", "-l", "50%", "sleep 600")
+    tmux("split-window", "-t", f"{OUTER_SESSION}:0.0", "-h", "-l", "50%", "sleep 600 # =ccmux-inner")
     tmux("resize-pane", "-t", f"{OUTER_SESSION}:0.0", "-x", "41")
     yield f"{OUTER_SESSION}:0"
     subprocess.run(["tmux", "kill-server"], capture_output=True)
@@ -107,6 +107,20 @@ def test_sidebar_moves_even_when_it_is_the_active_pane(outer):
     session_layout.sync_layout(CFG)
     assert geometry(side)["pane_left"] == 0 and geometry(side)["pane_width"] == 41
     assert tmux("display-message", "-t", outer, "-p", "#{pane_id}") == side   # still focused
+
+
+def test_restart_sidebar_respawns_the_sidebar_not_pane_zero(outer, monkeypatch):
+    # Regression: in the compact layout the sidebar is the bottom bar, so pane 0 is Claude's pane.
+    # `ccmux reload` used to respawn ":0.0" and replaced the Claude view with a second sidebar.
+    monkeypatch.setattr(session_layout, "_sidebar_command", lambda: "sleep 601 # ccmux.ui.sidebar")
+    monkeypatch.setattr(session_layout, "_send_sigwinch_to_pane", lambda target: None)
+    resize(outer, 60, 30)
+    session_layout.sync_layout(CFG)
+    assert session_layout.restart_sidebar()
+    starts = tmux("list-panes", "-t", outer, "-F", "#{pane_start_command}").splitlines()
+    assert sum("=ccmux-inner" in s for s in starts) == 1
+    assert sum("ccmux.ui.sidebar" in s for s in starts) == 1
+    assert any("sleep 601" in s for s in starts)   # the sidebar pane was the one respawned
 
 
 def test_layout_changes_keep_focus(outer):
