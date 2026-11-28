@@ -380,23 +380,6 @@ Screen.strip SessionRow .line2 {
     content-align: center middle;
 }
 
-/* Compact layout (phone): the sidebar is a bar along the bottom. Collapsed it is one line, "☰ ● ● ●";
-   focused (tap) it grows upward and shows the list, without the big title. */
-
-#bar-line {
-    display: none;
-    height: 1;
-    padding: 0 1;
-}
-
-Screen.bar.strip #bar-line {
-    display: block;
-}
-
-Screen.bar #title {
-    display: none;
-}
-
 Screen.strip .no-sessions {
     display: none;
 }

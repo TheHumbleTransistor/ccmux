@@ -208,6 +208,7 @@ def _install_outer_hooks() -> None:
     install_detach_hook()
     _rebind_detach_key()
     install_layout_hook()
+    install_view_buttons()
 
 
 def _layout_sync_command() -> str:
@@ -401,27 +402,14 @@ def _find_sidebar_pane(target: str) -> str | None:
 
 
 def _sidebar_is_bar(pane: str) -> bool:
-    """True when the sidebar spans the window's full width along the bottom (the compact layout's bar)."""
+    """True for a sidebar left at the bottom by an earlier build (moved back on the next full layout)."""
     out = _tmux_out("display-message", "-t", pane, "-p", "#{pane_at_bottom} #{pane_width} #{window_width}")
     parts = out.split()
     return len(parts) == 3 and parts[0] == "1" and parts[1] == parts[2]
 
 
-def _move_sidebar(pane: str, target: str, bar: bool, window_width: int) -> None:
-    """Move the sidebar pane: a 1-row bar along the bottom (compact), or back to the left column (full).
-
-    join-pane needs a destination pane other than the one being moved (the sidebar is often the
-    active pane, which is what a bare window target would resolve to), so name another pane.
-    """
-    others = [p for p in _tmux_out("list-panes", "-t", target, "-F", "#{pane_id}").splitlines() if p != pane]
-    if not others:
-        return
-    if bar:
-        args = ["join-pane", "-d", "-f", "-v", "-l", "1", "-s", pane, "-t", others[0]]
-    else:
-        args = ["join-pane", "-d", "-f", "-h", "-b", "-l", str(expanded_sidebar_width(window_width)),
-                "-s", pane, "-t", others[0]]
-    subprocess.run(["tmux", *args], capture_output=True)
+# Mobile mode shows one pane at a time (tmux zoom) with a status bar of buttons, one per pane.
+VIEWS = {"claude": f"={INNER_SESSION}", "bash": f"={BASH_SESSION}", "projects": "ccmux.ui.sidebar"}
 
 
 def desktop_auto_hide(config: LayoutConfig) -> bool:
@@ -430,51 +418,93 @@ def desktop_auto_hide(config: LayoutConfig) -> bool:
     return pref if pref is not None else config.auto_hide
 
 
-def bar_expanded_height(window_height: int) -> int:
-    """An opened bottom bar: two thirds of the window, at least 10 rows, leaving Claude 4."""
-    return max(1, min(window_height - 4, max(10, window_height * 2 // 3)))
-
-
-def sidebar_target_size(window: tuple[int, int], bar: bool, focused: bool,
-                        config: LayoutConfig, auto_hide: bool) -> tuple[str, int]:
-    """("-x" | "-y", size) for the sidebar pane: who has focus decides collapsed or expanded.
-
-    Bottom bar (compact): 1 row unless focused. Left column (full): full width, or the strip
-    when desktop auto-hide is on and it isn't focused.
-    """
-    width, height = window
-    if bar:
-        return "-y", bar_expanded_height(height) if focused else 1
+def sidebar_target_width(window_width: int, focused: bool, config: LayoutConfig, auto_hide: bool) -> int:
+    """Desktop sidebar column: full width, or the strip when auto-hide is on and it isn't focused."""
     if focused or not auto_hide:
-        return "-x", expanded_sidebar_width(width)
-    return "-x", config.strip_width
+        return expanded_sidebar_width(window_width)
+    return config.strip_width
 
 
-def _fit_sidebar(target: str, active: str, size: tuple[int, int], config: LayoutConfig,
-                 auto_hide: bool) -> bool:
-    """Resize the sidebar pane for the current focus. Returns True if it changed."""
+def _fit_sidebar(target: str, active: str, window_width: int, config: LayoutConfig, auto_hide: bool) -> bool:
+    """Resize the desktop sidebar column for the current focus. Returns True if it changed."""
     sidebar = _find_sidebar_pane(target)
     if sidebar is None:
         return False
-    bar = _sidebar_is_bar(sidebar)
-    flag, want = sidebar_target_size(size, bar, sidebar == active, config, auto_hide)
-    current = _tmux_out("display-message", "-t", sidebar, "-p",
-                        "#{pane_height}" if flag == "-y" else "#{pane_width}")
-    if current == str(want):
+    want = sidebar_target_width(window_width, sidebar == active, config, auto_hide)
+    if _tmux_out("display-message", "-t", sidebar, "-p", "#{pane_width}") == str(want):
         return False
-    subprocess.run(["tmux", "resize-pane", "-t", sidebar, flag, str(want)], capture_output=True)
+    subprocess.run(["tmux", "resize-pane", "-t", sidebar, "-x", str(want)], capture_output=True)
     return True
 
 
-def sync_layout(config: LayoutConfig | None = None, auto_hide: bool | None = None) -> str:
-    """Fit the outer window's layout to its current size and focus.
+def _is_zoomed(target: str) -> bool:
+    return _tmux_out("display-message", "-t", target, "-p", "#{window_zoomed_flag}") == "1"
 
-    Compact (a phone): no bash pane, and the sidebar becomes a 1-row bar along the bottom
-    (it expands upward when focused). Full: the sidebar is the left column and the bash pane
-    runs full width along the bottom. Then the sidebar is sized for who has focus: expanded
-    when focused, else collapsed (the bar always; the column only with desktop auto-hide).
-    Returns "compact", "full", "resized" (only the sidebar's size changed) or "unchanged".
-    Serialized with a lock so a burst of hooks can't race; each run re-reads the current state.
+
+def _set_status(on: bool) -> bool:
+    """Show or hide the outer session's status bar (the mobile buttons). Returns True if it changed."""
+    want = "on" if on else "off"
+    if _tmux_out("show-options", "-v", "-t", OUTER_SESSION, "status") == want:
+        return False
+    subprocess.run(["tmux", "set-option", "-t", OUTER_SESSION, "status", want], capture_output=True)
+    return True
+
+
+def show_view(name: str) -> bool:
+    """Mobile mode: show only the *name* pane (claude, bash or projects), zoomed, and highlight its button."""
+    target = f"{OUTER_SESSION}:0"
+    marker = VIEWS.get(name)
+    pane = _find_pane(target, marker) if marker else None
+    if pane is None:
+        return False
+    if _is_zoomed(target):
+        subprocess.run(["tmux", "select-pane", "-Z", "-t", pane], capture_output=True)   # -Z: stay zoomed
+    else:
+        subprocess.run(["tmux", "select-pane", "-t", pane], capture_output=True)
+        subprocess.run(["tmux", "resize-pane", "-Z", "-t", pane], capture_output=True)
+    subprocess.run(["tmux", "set-option", "-w", "-t", target, "@ccmux_view", name], capture_output=True)
+    subprocess.run(["tmux", "refresh-client", "-S"], capture_output=True)
+    return True
+
+
+GOLD, DARK = "#d7af5f", "#1e1e1e"
+
+
+def _status_buttons_format() -> str:
+    """tmux status-format for the mobile bar: three centred buttons (Claude, Bash, Projects), one click
+    range each, in ccmux's gold: the shown pane's button filled gold, the others gold text."""
+    on = f"#[fg={DARK}#,bg={GOLD}#,bold]"
+    off = f"#[fg={GOLD}#,bg={DARK}#,nobold]"
+    parts = [f"#[align=centre,bg={DARK},fg={GOLD}]"]
+    for name, label in (("claude", "Claude"), ("bash", "Bash"), ("projects", "Projects")):
+        parts.append(f"#[range=user|{name}]#{{?#{{==:#{{@ccmux_view}},{name}}},{on},{off}}}  {label}  "
+                     f"#[norange]#[fg={GOLD},bg={DARK},nobold] ")
+    return "".join(parts)
+
+
+def install_view_buttons() -> None:
+    """The mobile status bar: its format, and clicks on it switch the shown pane (other sessions keep tmux's default)."""
+    for key, val in (("status-position", "bottom"), ("status-style", f"bg={DARK},fg={GOLD}"),
+                     ("status-format[0]", _status_buttons_format())):
+        subprocess.run(["tmux", "set-option", "-t", OUTER_SESSION, key, val], capture_output=True)
+    python_exe = sys.executable or "python3"
+    subprocess.run(
+        ["tmux", "bind-key", "-T", "root", "MouseDown1Status",
+         "if-shell", "-F", f"#{{==:#{{session_name}},{OUTER_SESSION}}}",
+         f"run-shell -b '{python_exe} -m ccmux view #{{mouse_status_range}}'",
+         "select-window -t ="],
+        capture_output=True,
+    )
+
+
+def sync_layout(config: LayoutConfig | None = None, auto_hide: bool | None = None) -> str:
+    """Fit the outer window to its current size and focus.
+
+    Mobile (small window): show one pane at a time, zoomed (Claude to start), with the status bar of
+    buttons. Desktop: unzoomed (the normal 3-pane layout, untouched underneath), status bar off, and
+    the sidebar column sized for focus (the strip when desktop auto-hide is on and it isn't focused).
+    No pane is moved, killed or resized for mobile mode. Returns "mobile", "desktop", "resized"
+    (only the sidebar's width changed) or "unchanged". Serialized with a lock; re-reads the state.
     """
     target = f"{OUTER_SESSION}:0"
     if not tmux_session_exists(OUTER_SESSION):
@@ -486,49 +516,51 @@ def sync_layout(config: LayoutConfig | None = None, auto_hide: bool | None = Non
         size = _window_size(target)
         if size is None:
             return "unchanged"
-        width, _height = size
+        if is_compact(*size, config):
+            changed = False
+            if not _is_zoomed(target):
+                show_view("claude")
+                changed = True
+            changed = _set_status(True) or changed
+            return "mobile" if changed else "unchanged"
+        changed = False
+        if _is_zoomed(target):
+            subprocess.run(["tmux", "resize-pane", "-Z", "-t", target], capture_output=True)   # toggles off
+            changed = True
+        changed = _set_status(False) or changed
+        changed = _restore_panes(target, size[0]) or changed
         active = _tmux_out("display-message", "-t", target, "-p", "#{pane_id}")
-        try:
-            result = _sync_locked(target, size, width, config)
-        finally:
-            # Moving or killing panes can shift focus; give it back to the pane the user was in.
-            if active and _tmux_out("display-message", "-t", target, "-p", "#{pane_id}") != active:
-                subprocess.run(["tmux", "select-pane", "-t", active], capture_output=True)
         hide = desktop_auto_hide(config) if auto_hide is None else auto_hide
-        if _fit_sidebar(target, active, size, config, hide) and result == "unchanged":
-            result = "resized"
-        return result
+        resized = _fit_sidebar(target, active, size[0], config, hide)
+        resized = _fit_bash(target) or resized
+        return "desktop" if changed else ("resized" if resized else "unchanged")
 
 
-def _sync_locked(target: str, size: tuple[int, int], width: int, config: LayoutConfig) -> str:
-    bash_pane = _find_bash_pane(target)
-    sidebar = _find_sidebar_pane(target)
+def _fit_bash(target: str) -> bool:
+    """Keep the bash pane at its fixed height (window resizes redistribute rows proportionally)."""
+    bash = _find_bash_pane(target)
+    if bash is None or _tmux_out("display-message", "-t", bash, "-p", "#{pane_height}") == str(BASH_PANE_HEIGHT):
+        return False
+    subprocess.run(["tmux", "resize-pane", "-t", bash, "-y", str(BASH_PANE_HEIGHT)], capture_output=True)
+    return True
+
+
+def _restore_panes(target: str, window_width: int) -> bool:
+    """Repair a layout left by an earlier build (sidebar moved to the bottom, bash pane removed)."""
     changed = False
-    if is_compact(*size, config):
-        if bash_pane is not None:
-            subprocess.run(["tmux", "kill-pane", "-t", bash_pane], capture_output=True)
-            changed = True
-        if sidebar is not None and not _sidebar_is_bar(sidebar):
-            _move_sidebar(sidebar, target, bar=True, window_width=width)
-            changed = True
-        return "compact" if changed else "unchanged"
+    sidebar = _find_sidebar_pane(target)
     if sidebar is not None and _sidebar_is_bar(sidebar):
-        # Back to the left column first, so the bash pane added next spans the full width beneath.
-        if bash_pane is not None:
-            subprocess.run(["tmux", "kill-pane", "-t", bash_pane], capture_output=True)
-            bash_pane = None
-        _move_sidebar(sidebar, target, bar=False, window_width=width)
+        others = [p for p in _tmux_out("list-panes", "-t", target, "-F", "#{pane_id}").splitlines() if p != sidebar]
+        if others:
+            subprocess.run(["tmux", "join-pane", "-d", "-f", "-h", "-b", "-l",
+                            str(expanded_sidebar_width(window_width)), "-s", sidebar, "-t", others[0]],
+                           capture_output=True)
+            changed = True
+    if _find_bash_pane(target) is None and tmux_session_exists(BASH_SESSION):
+        subprocess.run(["tmux", "split-window", "-d", "-f", "-v", "-l", str(BASH_PANE_HEIGHT),
+                        "-t", target, _bash_attach_command()], capture_output=True)
         changed = True
-    if bash_pane is None and tmux_session_exists(BASH_SESSION):
-        # Full width along the bottom (-f), without taking focus (-d).
-        subprocess.run(
-            ["tmux", "split-window", "-d", "-f", "-v", "-l", str(BASH_PANE_HEIGHT),
-             "-t", target, _bash_attach_command()],
-            capture_output=True,
-        )
-        changed = True
-    return "full" if changed else "unchanged"
-
+    return changed
 
 
 def wait_for_settle(delay: float = RESIZE_SETTLE_SECONDS, marker: Path | None = None) -> bool:

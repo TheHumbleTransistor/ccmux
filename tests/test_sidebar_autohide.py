@@ -17,11 +17,10 @@ def test_sidebar_never_touches_tmux_without_its_pane(demo_app):
     assert demo_app._own_pane is None
 
 
-def test_collapsed_look_follows_the_size_tmux_gives():
-    assert _App.collapsed_for_size(3, 40, strip_width=3)       # desktop strip
-    assert _App.collapsed_for_size(50, 1, strip_width=3)       # phone bar, closed
-    assert not _App.collapsed_for_size(41, 40, strip_width=3)  # desktop column
-    assert not _App.collapsed_for_size(50, 22, strip_width=3)  # phone bar, opened
+def test_collapsed_look_follows_the_width_tmux_gives():
+    assert _App.collapsed_for_size(3, strip_width=3)        # desktop auto-hide strip
+    assert not _App.collapsed_for_size(41, strip_width=3)   # desktop column
+    assert not _App.collapsed_for_size(50, strip_width=3)   # phone: the Sessions view, full screen
 
 
 def _demo():
@@ -51,34 +50,6 @@ async def test_narrow_pane_shows_only_status_dots():
         assert app.screen.has_class("strip") and app.query_one("#title").display is False
         for row, name in zip(app.query(SessionRow), _names(app)):
             assert row.session_name not in name and ("\u25cf" in name or "\u25cb" in name)
-
-
-@pytest.mark.asyncio
-async def test_one_row_bar_shows_menu_and_a_dot_per_session():
-    app = _demo()
-    async with app.run_test(size=(60, 1)) as pilot:   # tmux made it the closed bottom bar
-        app.screen.add_class("bar")
-        await pilot.pause(0.2)
-        app._fit_look()
-        await pilot.pause()
-        bar = app.query_one("#bar-line")
-        text = str(bar.render())
-        assert bar.display is True and text.startswith("\u2630")
-        assert text.count("\u25cf") + text.count("\u25cb") == len(app.query(SessionRow))
-        assert app.screen.children[0].id == "bar-line"   # first, so a 1-row pane shows only the ☰ line
-
-
-@pytest.mark.asyncio
-async def test_opened_bar_shows_the_list_without_the_title():
-    app = _demo()
-    async with app.run_test(size=(60, 22)) as pilot:   # tmux opened the bar
-        app.screen.add_class("bar")
-        await pilot.pause(0.2)
-        app._fit_look()
-        await pilot.pause()
-        assert not app.screen.has_class("strip")
-        assert app.query_one("#bar-line").display is False and app.query_one("#title").display is False
-        assert app.query_one("#instance-list").display is True
 
 
 @pytest.mark.asyncio

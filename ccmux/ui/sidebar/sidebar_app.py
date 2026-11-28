@@ -104,7 +104,6 @@ class SidebarApp(App):
         self._strip = False
 
     def compose(self) -> ComposeResult:
-        yield Static("", id="bar-line")   # the collapsed bottom bar (compact layout): ☰ and a dot per session
         yield TitleBanner()
         self._session_list = Vertical(id="instance-list")
         yield self._session_list
@@ -205,28 +204,19 @@ class SidebarApp(App):
 
     # -- adaptive look (issue #70) ------------------------------------------
     # tmux owns the geometry: `ccmux layout-sync` (run by tmux hooks on resize and focus changes)
-    # moves and sizes this pane. The sidebar only draws to fit the size it's given.
+    # sizes this pane (and zooms one pane at a time on a phone). The sidebar only draws to fit.
 
     def _tmux(self, *args: str) -> str:
         result = subprocess.run(["tmux", *args], capture_output=True, text=True)
         return result.stdout.strip() if result.returncode == 0 else ""
 
-    def _in_bottom_bar(self) -> bool:
-        """True when tmux has this pane full width along the bottom (the compact layout's bar)."""
-        if self._own_pane is None:
-            return self.screen.has_class("bar")   # tests and the demo set the class directly
-        out = self._tmux("display-message", "-t", self._own_pane, "-p",
-                         "#{pane_at_bottom} #{pane_width} #{window_width}").split()
-        return len(out) == 3 and out[0] == "1" and out[1] == out[2]
-
     @staticmethod
-    def collapsed_for_size(width: int, height: int, strip_width: int) -> bool:
-        """A pane this small shows the collapsed look: the dot strip (narrow) or the ☰ line (1 row)."""
-        return width <= strip_width + 2 or height <= 1
+    def collapsed_for_size(width: int, strip_width: int) -> bool:
+        """A pane this narrow (the desktop auto-hide strip) shows only status dots."""
+        return width <= strip_width + 2
 
     def _fit_look(self) -> None:
-        self.screen.set_class(self._in_bottom_bar(), "bar")
-        collapsed = self.collapsed_for_size(self.size.width, self.size.height, self._layout.strip_width)
+        collapsed = self.collapsed_for_size(self.size.width, self._layout.strip_width)
         if collapsed != self._strip:
             self._set_strip(collapsed)
 
@@ -234,16 +224,11 @@ class SidebarApp(App):
         self.call_after_refresh(self._fit_look)
 
     def _set_strip(self, strip: bool) -> None:
-        """Switch between the collapsed look (dots / ☰ line) and the full list."""
+        """Switch between the collapsed look (status dots) and the full list."""
         self._strip = strip
         self.screen.set_class(strip, "strip")
         for row in self.query(SessionRow):
             row.set_strip(strip)
-        self._update_bar_line()
-
-    def _update_bar_line(self) -> None:
-        dots = " ".join(row.indicator_markup() for row in self.query(SessionRow))
-        self.query_one("#bar-line", Static).update(f"\u2630 {dots}")   # ☰
 
     def _request_layout(self) -> None:
         """Ask ccmux to re-apply the layout now (e.g. after the About page toggle)."""
@@ -517,7 +502,6 @@ class SidebarApp(App):
                 if self._strip:
                     for row in self.query(SessionRow):
                         row.set_strip(True)
-                    self._update_bar_line()
 
     async def _refresh_sessions_locked(self, caller: str) -> None:
         log.debug("refresh START caller=%s", caller)
@@ -715,7 +699,17 @@ class SidebarApp(App):
                 )
             except Exception:
                 pass
-        # Focus the Claude Code pane in the outer session
+        # Focus the Claude Code pane in the outer session. In mobile mode (one pane at a time,
+        # zoomed) switch the view to Claude instead: a plain select-pane would un-zoom.
+        zoomed = await asyncio.to_thread(
+            subprocess.run, ["tmux", "display-message", "-t", ":0", "-p", "#{window_zoomed_flag}"],
+            capture_output=True, text=True,
+        )
+        if zoomed.stdout.strip() == "1":
+            await asyncio.to_thread(
+                subprocess.run, [sys.executable, "-m", "ccmux", "view", "claude"], capture_output=True,
+            )
+            return
         try:
             await asyncio.to_thread(
                 subprocess.run,
