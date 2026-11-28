@@ -471,12 +471,3 @@ def _sync_locked(target: str, size: tuple[int, int], width: int, config: LayoutC
         changed = True
     return "full" if changed else "unchanged"
 
-
-def refresh_outer_clients() -> None:
-    """Make every terminal attached to the outer session redraw completely.
-
-    Some terminals (Termius on iOS when the keyboard opens) resize their screen without
-    discarding what was on it, which can leave a stale copy of the bottom bar on screen.
-    """
-    for client in _tmux_out("list-clients", "-t", OUTER_SESSION, "-F", "#{client_name}").splitlines():
-        subprocess.run(["tmux", "refresh-client", "-t", client], capture_output=True)

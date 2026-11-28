@@ -3,7 +3,6 @@
 
 import shutil
 import sys
-import time
 from typing import Annotated, Optional
 
 import cyclopts
@@ -33,7 +32,7 @@ from ccmux.session_ops import (
     do_session_which,
     stale_sessions_running,
 )
-from ccmux.session_layout import refresh_outer_clients, sync_layout
+from ccmux.session_layout import sync_layout
 from ccmux.state import get_tmux_session_version
 from ccmux.tmux_ops import check_tmux_installed, kill_all_ccmux_sessions
 
@@ -191,8 +190,6 @@ def layout_sync() -> None:
     """Show or hide the bash pane for the current window size (run by a tmux hook)."""
     try:
         sync_layout()
-        time.sleep(0.3)   # let the terminal finish resizing, then have it redraw everything
-        refresh_outer_clients()
     except Exception:
         pass   # a hook must never print into the user's terminal
 
