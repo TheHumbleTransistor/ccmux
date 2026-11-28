@@ -296,11 +296,14 @@ def find_session_by_path(path: str) -> Optional[tuple[str, Session]]:
 # --- Sidebar preferences ---
 
 def get_sidebar_prefs() -> dict:
-    """Return sidebar UI preferences: repo_order (repo paths) and collapsed_repos."""
+    """Return sidebar UI preferences: repo_order (repo paths), collapsed_repos, and auto_hide
+    (the About page's desktop auto-hide toggle; None until the user sets it)."""
     prefs = _load_raw().get("sidebar", {})
+    auto_hide = prefs.get("auto_hide")
     return {
         "repo_order": list(prefs.get("repo_order", [])),
         "collapsed_repos": list(prefs.get("collapsed_repos", [])),
+        "auto_hide": auto_hide if isinstance(auto_hide, bool) else None,
     }
 
 

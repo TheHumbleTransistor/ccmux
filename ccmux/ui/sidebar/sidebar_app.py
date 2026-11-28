@@ -98,6 +98,7 @@ class SidebarApp(App):
         # Auto-hide (issue #70): a thin strip while the pane isn't focused. Only when given our tmux
         # pane (the entry point passes $TMUX_PANE; tests and embedders don't, so they never resize panes).
         self._layout = get_layout_config()
+        self._desktop_auto_hide = self._layout.auto_hide   # About page toggle (saved pref) overrides it
         self._own_pane = tmux_pane
         self._strip = False
         self._width_timer = None
@@ -120,7 +121,7 @@ class SidebarApp(App):
         # Schedule a deferred resize to catch SIGWINCH events lost during
         # pane setup (the panes are split/resized after the sidebar starts).
         self.set_timer(0.5, self._deferred_resize)
-        if self._auto_hide_enabled():
+        if self._own_pane is not None:
             self.set_timer(0.8, self._collapse_if_inactive)
 
     def _deferred_resize(self) -> None:
@@ -202,26 +203,30 @@ class SidebarApp(App):
         """Clear the repo group selection and hide the Add bar when the sidebar pane loses focus."""
         self._select_group(None)
         self.query_one(AddButton).hide()
-        if self._auto_hide_enabled() and self._view == "list":
+        if self._should_collapse() and self._view == "list":
             self._set_strip(True)
 
     def on_app_focus(self) -> None:
-        """The sidebar pane got focus (click, tap or keys): expand an auto-hidden sidebar."""
-        if self._auto_hide_enabled():
+        """The sidebar pane got focus (click, tap or keys): expand a collapsed sidebar."""
+        if self._own_pane is not None and self._strip:
             self._set_strip(False)
 
     # -- auto-hide (issue #70) ----------------------------------------------
 
     def _auto_hide_enabled(self) -> bool:
-        return self._layout.auto_hide and self._own_pane is not None
+        """Desktop auto-hide is on and we can resize our own pane."""
+        return self._desktop_auto_hide and self._own_pane is not None
+
+    def _should_collapse(self) -> bool:
+        """When unfocused: the phone's bottom bar always collapses; the desktop column only with auto-hide."""
+        return self._own_pane is not None and (self.screen.has_class("bar") or self._desktop_auto_hide)
 
     def _tmux(self, *args: str) -> str:
         result = subprocess.run(["tmux", *args], capture_output=True, text=True)
         return result.stdout.strip() if result.returncode == 0 else ""
 
     def _collapse_if_inactive(self) -> None:
-        if self._tmux("display-message", "-t", self._own_pane, "-p", "#{pane_active}") == "0":
-            self._set_strip(True)
+        self._apply_width()   # learns whether we're the bar, and collapses if unfocused and allowed
 
     def _geometry(self) -> dict[str, int] | None:
         keys = ("pane_width", "pane_height", "pane_at_bottom", "window_width", "window_height", "pane_active")
@@ -266,16 +271,17 @@ class SidebarApp(App):
         geo = self._geometry()
         if geo is None:
             return
+        bar = self._is_bar(geo)
+        if self.screen.has_class("bar") != bar:
+            self.screen.set_class(bar, "bar")
         # Focus events can be lost while tmux moves panes around: trust tmux about who's active.
-        if self._layout.auto_hide and self._strip != (geo["pane_active"] == 0):
-            self._strip = geo["pane_active"] == 0
+        want_strip = geo["pane_active"] == 0 and (bar or self._desktop_auto_hide)
+        if self._strip != want_strip:
+            self._strip = want_strip
             self.screen.set_class(self._strip, "strip")
             for row in self.query(SessionRow):
                 row.set_strip(self._strip)
             self._update_bar_line()
-        bar = self._is_bar(geo)
-        if self.screen.has_class("bar") != bar:
-            self.screen.set_class(bar, "bar")
         self._apply_bar_visibility()
         if bar:
             want = 1 if self._strip else max(1, min(geo["window_height"] - 4, max(10, geo["window_height"] * 2 // 3)))
@@ -288,7 +294,7 @@ class SidebarApp(App):
 
     def on_resize(self, event: events.Resize) -> None:
         """tmux redistributes widths when the window resizes (phone <-> desktop): re-assert ours."""
-        if not self._auto_hide_enabled():
+        if self._own_pane is None:
             return
         if self._width_timer is not None:
             self._width_timer.stop()
@@ -296,10 +302,22 @@ class SidebarApp(App):
 
     async def _load_prefs(self) -> None:
         if not self._persist_prefs:
+            self.query_one(AboutPanel).set_auto_hide(self._desktop_auto_hide)
             return
         prefs = await asyncio.to_thread(state.get_sidebar_prefs)
         self._repo_order = prefs["repo_order"]
         self._collapsed_repos = set(prefs["collapsed_repos"])
+        if prefs.get("auto_hide") is not None:   # the About page setting overrides config.toml
+            self._desktop_auto_hide = prefs["auto_hide"]
+        self.query_one(AboutPanel).set_auto_hide(self._desktop_auto_hide)
+
+    async def on_about_panel_auto_hide_changed(self, message: AboutPanel.AutoHideChanged) -> None:
+        """The About page's toggle: save it and apply it right away."""
+        self._desktop_auto_hide = message.value
+        if not message.value and self._strip:
+            self._set_strip(False)
+        if self._persist_prefs:
+            await asyncio.to_thread(state.update_sidebar_prefs, auto_hide=message.value)
 
     async def _save_prefs(self) -> None:
         if not self._persist_prefs:

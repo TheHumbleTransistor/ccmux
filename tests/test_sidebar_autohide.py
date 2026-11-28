@@ -61,3 +61,28 @@ async def test_bottom_bar_line_has_menu_and_one_dot_per_session(demo_app):
 def test_is_bar_geometry():
     assert _App._is_bar({"pane_width": 60, "pane_height": 1, "pane_at_bottom": 1, "window_width": 60, "window_height": 30, "pane_active": 0})
     assert not _App._is_bar({"pane_width": 41, "pane_height": 40, "pane_at_bottom": 0, "window_width": 160, "window_height": 45, "pane_active": 1})
+
+
+@pytest.mark.asyncio
+async def test_about_page_toggle_controls_desktop_auto_hide(demo_app):
+    from textual.widgets import Checkbox
+    async with demo_app.run_test(size=(41, 40)) as pilot:
+        app = pilot.app
+        box = app.query_one("#about-auto-hide", Checkbox)
+        assert box.value is False and app._desktop_auto_hide is False   # off by default
+        box.value = True
+        await pilot.pause()
+        assert app._desktop_auto_hide is True
+        app._set_strip(True)
+        box.value = False   # turning it off expands a collapsed sidebar right away
+        await pilot.pause()
+        assert app._desktop_auto_hide is False and not app._strip
+
+
+def test_auto_hide_pref_defaults_to_unset(tmp_path, monkeypatch):
+    from ccmux.state import store
+    monkeypatch.setattr(store, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(store, "STATE_FILE", tmp_path / "state.json")
+    assert store.get_sidebar_prefs()["auto_hide"] is None
+    store.update_sidebar_prefs(auto_hide=True)
+    assert store.get_sidebar_prefs()["auto_hide"] is True

@@ -84,7 +84,7 @@ class LayoutConfig:
     """Adaptive layout settings: [layout] and the auto-hide keys of [sidebar] in config.toml."""
     compact_width: int = COMPACT_WIDTH
     compact_height: int = COMPACT_HEIGHT
-    auto_hide: bool = True
+    auto_hide: bool = False   # desktop (left column) auto-hide; the phone's bottom bar always collapses
     strip_width: int = STRIP_WIDTH
 
 
@@ -97,11 +97,11 @@ def get_layout_config(user_config: Optional[dict] = None) -> LayoutConfig:
     cfg = load_user_config() if user_config is None else user_config
     layout = cfg.get("layout", {}) if isinstance(cfg.get("layout"), dict) else {}
     sidebar = cfg.get("sidebar", {}) if isinstance(cfg.get("sidebar"), dict) else {}
-    auto_hide = sidebar.get("auto_hide", True)
+    auto_hide = sidebar.get("auto_hide", False)
     return LayoutConfig(
         compact_width=_positive_int(layout.get("compact_width"), COMPACT_WIDTH),
         compact_height=_positive_int(layout.get("compact_height"), COMPACT_HEIGHT),
-        auto_hide=auto_hide if isinstance(auto_hide, bool) else True,
+        auto_hide=auto_hide if isinstance(auto_hide, bool) else False,
         strip_width=_positive_int(sidebar.get("strip_width"), STRIP_WIDTH),
     )
 

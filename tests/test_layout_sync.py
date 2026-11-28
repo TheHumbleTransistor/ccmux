@@ -61,10 +61,10 @@ def test_expanded_sidebar_leaves_room_for_claude():
 
 
 def test_layout_config_defaults_and_overrides():
-    assert get_layout_config({}) == LayoutConfig(100, 24, True, 3)
+    assert get_layout_config({}) == LayoutConfig(100, 24, False, 3)   # desktop auto-hide is off by default
     got = get_layout_config({"layout": {"compact_width": 80, "compact_height": "x"},
-                             "sidebar": {"auto_hide": False, "strip_width": 0}})
-    assert got == LayoutConfig(compact_width=80, compact_height=24, auto_hide=False, strip_width=3)
+                             "sidebar": {"auto_hide": True, "strip_width": 0}})
+    assert got == LayoutConfig(compact_width=80, compact_height=24, auto_hide=True, strip_width=3)
 
 
 def geometry(pane: str) -> dict:

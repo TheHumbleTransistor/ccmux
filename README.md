@@ -104,13 +104,14 @@ SSH. tmux sizes the window to whichever terminal you typed in last.
   sidebar becomes a one-line bar along the bottom: `☰` and a status dot per session. Tap it to open the session list
   upward; picking a session closes it again.
 - **Full (desktop):** the sidebar is the left column and the bash pane is back along the bottom.
-- **Auto-hide:** when the sidebar isn't focused it shrinks to a thin strip of status dots (or the one-line bar);
-  click it to expand.
+- **Auto-hide (desktop, off by default):** turn it on in the About page (click the CCMUX title → Settings) and an
+  unfocused sidebar shrinks to a thin strip of status dots; click it to expand. On a phone the sidebar is always the
+  one-line bar.
 
 ```toml
 # ~/.ccmux/config.toml
 [sidebar]
-auto_hide = true      # false = the sidebar always stays full width
+auto_hide = false     # desktop auto-hide default; the About page toggle overrides it
 strip_width = 3
 
 [layout]
