@@ -2,6 +2,7 @@
 
 import fcntl
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -117,6 +118,17 @@ if [ -n "$WIN" ]; then
         [ -n "$SID" ] && tmux set-option -w -t "{BASH_SESSION}:$WIN" @ccmux_sid "$SID" 2>/dev/null
         tmux select-window -t "{BASH_SESSION}:$WIN" 2>/dev/null
     fi
+fi
+# The mobile status bar's "repo: session" label (outer window option @ccmux_label).
+REPO=$(tmux display-message -t "{INNER_SESSION}" -p '#{{pane_start_command}}' 2>/dev/null | sed -n 's/.*CCMUX_REPO_ROOT=\\([^;]*\\);.*/\\1/p')
+if [ -n "$WIN" ]; then
+    LABEL="$WIN"; [ -n "$REPO" ] && LABEL="$(basename "$REPO"): $WIN"
+    # Clip to the room left of the tabs (never cover them); see fit_label().
+    ROOM=$(( $(tmux display-message -t "{OUTER_SESSION}:0" -p '#{{window_width}}' 2>/dev/null || echo 0) - {LABEL_RESERVED} ))
+    if [ "$ROOM" -lt 2 ]; then LABEL=""
+    elif [ "${{#LABEL}}" -gt "$ROOM" ]; then LABEL="$(printf '%s' "$LABEL" | cut -c1-$((ROOM - 1)))…"; fi
+    tmux set-option -w -t "{OUTER_SESSION}:0" @ccmux_label "$LABEL" 2>/dev/null
+    tmux refresh-client -S 2>/dev/null
 fi
 for f in "$HOME/.ccmux/sidebar_pids"/*.pid; do
     [ -f "$f" ] || continue
@@ -454,6 +466,36 @@ def _set_status(on: bool) -> bool:
     return True
 
 
+def session_label() -> str:
+    """\"repo: session\" for the Claude session shown in the inner session (the mobile status bar's label)."""
+    win = _tmux_out("display-message", "-t", INNER_SESSION, "-p", "#{window_name}")
+    start = _tmux_out("display-message", "-t", INNER_SESSION, "-p", "#{pane_start_command}")
+    m = re.search(r"CCMUX_REPO_ROOT=([^;]*);", start)
+    repo = os.path.basename(m.group(1).rstrip("/")) if m and m.group(1) else ""
+    if not win:
+        return repo
+    return f"{repo}: {win}" if repo else win
+
+
+TABS_WIDTH = 32       # "| Projects | Agent | Terminal | " (see _status_buttons_format)
+LABEL_RESERVED = TABS_WIDTH + 2   # plus the leading space and a gap before the tabs
+
+
+def fit_label(label: str, window_width: int) -> str:
+    """Clip the label to the room left of the tabs, so it can never cover them ("…" when clipped)."""
+    room = window_width - LABEL_RESERVED
+    if room < 2:
+        return ""
+    return label if len(label) <= room else label[:room - 1] + "\u2026"
+
+
+def update_label() -> None:
+    size = _window_size(f"{OUTER_SESSION}:0")
+    label = fit_label(session_label(), size[0]) if size else session_label()
+    subprocess.run(["tmux", "set-option", "-w", "-t", f"{OUTER_SESSION}:0", "@ccmux_label", label],
+                   capture_output=True)
+
+
 def show_view(name: str) -> bool:
     """Mobile mode: show only the *name* pane (projects, agent or terminal), zoomed, and highlight its button."""
     target = f"{OUTER_SESSION}:0"
@@ -468,22 +510,25 @@ def show_view(name: str) -> bool:
         subprocess.run(["tmux", "select-pane", "-t", pane], capture_output=True)
         subprocess.run(["tmux", "resize-pane", "-Z", "-t", pane], capture_output=True)
     subprocess.run(["tmux", "set-option", "-w", "-t", target, "@ccmux_view", name], capture_output=True)
+    update_label()
     subprocess.run(["tmux", "refresh-client", "-S"], capture_output=True)
     return True
 
 
-GOLD, DARK = "#d7af5f", "#1e1e1e"
+GOLD, DARK, GREY = "#d7af5f", "#1e1e1e", "#9e9e9e"
 
 
 def _status_buttons_format() -> str:
-    """tmux status-format for the mobile bar: three centred buttons (Projects, Agent, Terminal), one click
-    range each, in ccmux's gold: the shown pane's button filled gold, the others gold text."""
+    """tmux status-format for the mobile bar: "repo: session" in grey on the left, and on the right three tabs
+    "| Projects | Agent | Terminal |", one click range each, in ccmux's gold (the shown tab filled)."""
     on = f"#[fg={DARK}#,bg={GOLD}#,bold]"
     off = f"#[fg={GOLD}#,bg={DARK}#,nobold]"
-    parts = [f"#[align=centre,bg={DARK},fg={GOLD}]"]
+    parts = [f"#[align=left,bg={DARK},fg={GREY}] #{{@ccmux_label}}",
+             f"#[align=right,fg={GOLD},bg={DARK}]|"]
     for name, label in (("projects", "Projects"), ("agent", "Agent"), ("terminal", "Terminal")):
-        parts.append(f"#[range=user|{name}]#{{?#{{==:#{{@ccmux_view}},{name}}},{on},{off}}}  {label}  "
-                     f"#[norange]#[fg={GOLD},bg={DARK},nobold] ")
+        parts.append(f"#[range=user|{name}]#{{?#{{==:#{{@ccmux_view}},{name}}},{on},{off}}} {label} "
+                     f"#[norange]#[fg={GOLD},bg={DARK},nobold]|")
+    parts.append(" ")
     return "".join(parts)
 
 
@@ -526,6 +571,7 @@ def sync_layout(config: LayoutConfig | None = None, auto_hide: bool | None = Non
             if not _is_zoomed(target):
                 show_view("agent")
                 changed = True
+            update_label()   # re-fit "repo: session" to the new width
             changed = _set_status(True) or changed
             return "mobile" if changed else "unchanged"
         changed = False

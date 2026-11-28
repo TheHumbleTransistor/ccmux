@@ -148,6 +148,9 @@ def test_status_buttons_format_has_a_click_range_per_pane():
     for name in ("projects", "agent", "terminal"):
         assert f"#[range=user|{name}]" in fmt and f"#{{==:#{{@ccmux_view}},{name}}}" in fmt
     assert fmt.index("Projects") < fmt.index("Agent") < fmt.index("Terminal") and "#d7af5f" in fmt
+    left, right = fmt.split("#[align=right", 1)
+    assert "@ccmux_label" in left and "fg=#9e9e9e" in left          # grey "repo: session" on the left
+    assert right.count("|") - right.count("range=user|") == 4       # | Projects | Agent | Terminal |
 
 
 def test_view_buttons_binding_installed_for_ccmux_only(outer):
@@ -243,3 +246,43 @@ def test_notify_hook_survives_stale_sidebar_pid_files(tmp_path, monkeypatch):
     script.write_text(session_layout._build_hook_script())
     p = subprocess.run(["sh", str(script)], env={**os.environ, "HOME": str(home)}, capture_output=True)
     assert p.returncode == 0 and not dead.exists()
+
+
+def _inner_session(name="marlin", repo="/home/me/work/infra"):
+    tmux("new-session", "-d", "-s", "ccmux-inner", "-n", name,
+         f"export CCMUX_SESSION={name}; export CCMUX_REPO_ROOT={repo}; sleep 600")
+
+
+def test_session_label_is_repo_and_session(outer):
+    _inner_session()
+    assert session_layout.session_label() == "infra: marlin"
+    session_layout.update_label()
+    assert tmux("show-options", "-w", "-v", "-t", outer, "@ccmux_label") == "infra: marlin"
+
+
+def test_switching_sessions_updates_the_label_via_the_hook(outer, tmp_path):
+    import os
+    _inner_session("condor", "/home/me/personal/mushroom-book")
+    script = tmp_path / "notify.sh"
+    script.write_text(session_layout._build_hook_script())
+    env = {**os.environ, "HOME": str(tmp_path)}
+    assert subprocess.run(["sh", str(script)], env=env, capture_output=True).returncode == 0
+    assert tmux("show-options", "-w", "-v", "-t", outer, "@ccmux_label") == "mushroom-book: condor"
+
+
+def test_label_is_clipped_so_it_never_covers_the_tabs():
+    long = "a-very-long-repository-name: some-long-session-name"
+    for width in (36, 40, 50, 70, 120):
+        fitted = session_layout.fit_label(long, width)
+        assert len(fitted) <= max(0, width - session_layout.LABEL_RESERVED)
+    assert session_layout.fit_label(long, 50).endswith("…")
+    assert session_layout.fit_label("infra: marlin", 70) == "infra: marlin"
+    assert session_layout.fit_label("infra: marlin", 30) == ""   # too narrow: only the tabs
+
+
+def test_tabs_width_matches_the_format():
+    fmt = session_layout._status_buttons_format()
+    import re
+    right = fmt.split("#[align=right", 1)[1]
+    visible = re.sub(r"#\[[^\]]*\]|#\{\?[^,]*\},[^}]*\},[^}]*\}", "", right.split("]", 1)[1])
+    assert len(visible) == session_layout.TABS_WIDTH, repr(visible)
