@@ -100,10 +100,10 @@ one directory is configured.
 The layout adapts to the window size, so the same workspace works from a desktop terminal and from a phone over
 SSH. tmux sizes the window to whichever terminal you typed in last.
 
-- **Compact (phone):** below 100 columns or 24 rows, the bash pane is hidden (its session keeps running) and the
-  sidebar becomes a one-line bar along the bottom: `☰` and a status dot per session. Tap it to open the session list
-  upward; picking a session closes it again.
-- **Full (desktop):** the sidebar is the left column and the bash pane is back along the bottom.
+- **Compact (phone):** below 100 columns or 24 rows, one pane is shown at a time, full screen, with a gold button bar
+  at the bottom: **Projects · Agent · Terminal**. Tap a button to switch; picking a session in Projects goes back to
+  Agent. The normal layout stays intact underneath.
+- **Full (desktop):** the normal layout: sidebar on the left, Claude, and the bash pane along the bottom.
 - **Auto-hide (desktop, off by default):** turn it on in the About page (click the CCMUX title → Settings) and an
   unfocused sidebar shrinks to a thin strip of status dots; click it to expand. On a phone the sidebar is always the
   one-line bar.

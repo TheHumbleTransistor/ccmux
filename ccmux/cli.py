@@ -204,7 +204,7 @@ def main():
     # Internal command run by a tmux hook: no install checks, no upgrade prompt, never any output.
     if sys.argv[1:2] == ["view"]:   # a mobile status-bar button (tmux binding): no checks, no output
         try:
-            show_view(sys.argv[2] if len(sys.argv) > 2 else "claude")
+            show_view(sys.argv[2] if len(sys.argv) > 2 else "agent")
         except Exception:
             pass
         return

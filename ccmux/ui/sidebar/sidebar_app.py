@@ -700,14 +700,14 @@ class SidebarApp(App):
             except Exception:
                 pass
         # Focus the Claude Code pane in the outer session. In mobile mode (one pane at a time,
-        # zoomed) switch the view to Claude instead: a plain select-pane would un-zoom.
+        # zoomed) switch to the Agent view instead: a plain select-pane would un-zoom.
         zoomed = await asyncio.to_thread(
             subprocess.run, ["tmux", "display-message", "-t", ":0", "-p", "#{window_zoomed_flag}"],
             capture_output=True, text=True,
         )
         if zoomed.stdout.strip() == "1":
             await asyncio.to_thread(
-                subprocess.run, [sys.executable, "-m", "ccmux", "view", "claude"], capture_output=True,
+                subprocess.run, [sys.executable, "-m", "ccmux", "view", "agent"], capture_output=True,
             )
             return
         try:

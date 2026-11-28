@@ -409,7 +409,8 @@ def _sidebar_is_bar(pane: str) -> bool:
 
 
 # Mobile mode shows one pane at a time (tmux zoom) with a status bar of buttons, one per pane.
-VIEWS = {"claude": f"={INNER_SESSION}", "bash": f"={BASH_SESSION}", "projects": "ccmux.ui.sidebar"}
+VIEWS = {"projects": "ccmux.ui.sidebar", "agent": f"={INNER_SESSION}", "terminal": f"={BASH_SESSION}"}
+VIEW_ALIASES = {"claude": "agent", "bash": "terminal", "sessions": "projects"}
 
 
 def desktop_auto_hide(config: LayoutConfig) -> bool:
@@ -451,8 +452,9 @@ def _set_status(on: bool) -> bool:
 
 
 def show_view(name: str) -> bool:
-    """Mobile mode: show only the *name* pane (claude, bash or projects), zoomed, and highlight its button."""
+    """Mobile mode: show only the *name* pane (projects, agent or terminal), zoomed, and highlight its button."""
     target = f"{OUTER_SESSION}:0"
+    name = VIEW_ALIASES.get(name, name)
     marker = VIEWS.get(name)
     pane = _find_pane(target, marker) if marker else None
     if pane is None:
@@ -471,12 +473,12 @@ GOLD, DARK = "#d7af5f", "#1e1e1e"
 
 
 def _status_buttons_format() -> str:
-    """tmux status-format for the mobile bar: three centred buttons (Claude, Bash, Projects), one click
+    """tmux status-format for the mobile bar: three centred buttons (Projects, Agent, Terminal), one click
     range each, in ccmux's gold: the shown pane's button filled gold, the others gold text."""
     on = f"#[fg={DARK}#,bg={GOLD}#,bold]"
     off = f"#[fg={GOLD}#,bg={DARK}#,nobold]"
     parts = [f"#[align=centre,bg={DARK},fg={GOLD}]"]
-    for name, label in (("claude", "Claude"), ("bash", "Bash"), ("projects", "Projects")):
+    for name, label in (("projects", "Projects"), ("agent", "Agent"), ("terminal", "Terminal")):
         parts.append(f"#[range=user|{name}]#{{?#{{==:#{{@ccmux_view}},{name}}},{on},{off}}}  {label}  "
                      f"#[norange]#[fg={GOLD},bg={DARK},nobold] ")
     return "".join(parts)
@@ -519,7 +521,7 @@ def sync_layout(config: LayoutConfig | None = None, auto_hide: bool | None = Non
         if is_compact(*size, config):
             changed = False
             if not _is_zoomed(target):
-                show_view("claude")
+                show_view("agent")
                 changed = True
             changed = _set_status(True) or changed
             return "mobile" if changed else "unchanged"

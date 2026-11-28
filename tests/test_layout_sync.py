@@ -93,7 +93,7 @@ def test_mobile_zooms_claude_and_shows_the_buttons(outer):
     assert session_layout.sync_layout(CFG) == "mobile"
     assert zoomed(outer) and "=ccmux-inner" in shown(outer)          # Claude, full screen
     assert tmux("show-options", "-v", "-t", OUTER_SESSION, "status") == "on"
-    assert tmux("show-options", "-w", "-v", "-t", outer, "@ccmux_view") == "claude"
+    assert tmux("show-options", "-w", "-v", "-t", outer, "@ccmux_view") == "agent"
     assert set(panes(outer)) == ids_before                           # nothing killed or created
     assert session_layout.sync_layout(CFG) == "unchanged"
 
@@ -101,10 +101,12 @@ def test_mobile_zooms_claude_and_shows_the_buttons(outer):
 def test_view_buttons_switch_the_shown_pane(outer):
     resize(outer, 60, 30)
     session_layout.sync_layout(CFG)
-    for name, marker in (("projects", "ccmux.ui.sidebar"), ("bash", "=ccmux-bash"), ("claude", "=ccmux-inner")):
+    for name, marker in (("projects", "ccmux.ui.sidebar"), ("terminal", "=ccmux-bash"), ("agent", "=ccmux-inner")):
         assert session_layout.show_view(name)
         assert zoomed(outer) and marker in shown(outer)
         assert tmux("show-options", "-w", "-v", "-t", outer, "@ccmux_view") == name
+    assert session_layout.show_view("bash") and "=ccmux-bash" in shown(outer)   # old names still work
+    assert tmux("show-options", "-w", "-v", "-t", outer, "@ccmux_view") == "terminal"
     assert not session_layout.show_view("nonsense")
 
 
@@ -143,16 +145,16 @@ def test_old_bottom_bar_layout_is_repaired_on_desktop(outer):
 
 def test_status_buttons_format_has_a_click_range_per_pane():
     fmt = session_layout._status_buttons_format()
-    for name in ("claude", "bash", "projects"):
+    for name in ("projects", "agent", "terminal"):
         assert f"#[range=user|{name}]" in fmt and f"#{{==:#{{@ccmux_view}},{name}}}" in fmt
-    assert fmt.index("Claude") < fmt.index("Bash") < fmt.index("Projects") and "#d7af5f" in fmt
+    assert fmt.index("Projects") < fmt.index("Agent") < fmt.index("Terminal") and "#d7af5f" in fmt
 
 
 def test_view_buttons_binding_installed_for_ccmux_only(outer):
     session_layout.install_view_buttons()
     binding = tmux("list-keys", "-T", "root", "MouseDown1Status")
     assert "ccmux view" in binding and "select-window" in binding   # other sessions keep the default
-    assert "range=user|claude" in tmux("show-options", "-v", "-t", OUTER_SESSION, "status-format[0]")
+    assert "range=user|agent" in tmux("show-options", "-v", "-t", OUTER_SESSION, "status-format[0]")
 
 
 def test_restart_sidebar_respawns_the_sidebar_not_pane_zero(outer, monkeypatch):
@@ -162,7 +164,7 @@ def test_restart_sidebar_respawns_the_sidebar_not_pane_zero(outer, monkeypatch):
     monkeypatch.setattr(session_layout, "_send_sigwinch_to_pane", lambda target: None)
     resize(outer, 60, 30)
     session_layout.sync_layout(CFG)
-    session_layout.show_view("claude")   # mobile: Claude is the shown (zoomed, active) pane
+    session_layout.show_view("agent")   # mobile: Claude (Agent) is the shown (zoomed, active) pane
     assert session_layout.restart_sidebar()
     starts = tmux("list-panes", "-t", outer, "-F", "#{pane_start_command}").splitlines()
     assert sum("=ccmux-inner" in s for s in starts) == 1
