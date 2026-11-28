@@ -26,6 +26,17 @@ OUTER_SESSION = "ccmux"
 # Outer session pane dimensions
 SIDEBAR_WIDTH = 41   # 4 chars wider than 37-char CCMUX ASCII art title
 BASH_PANE_HEIGHT = 4
+SIDEBAR_MIN_INNER_WIDTH = 20   # an expanded sidebar always leaves Claude at least this many columns
+
+# Adaptive layout defaults (overridable in ~/.ccmux/config.toml, [layout] / [sidebar])
+COMPACT_WIDTH = 100   # below this many columns the bash pane is hidden
+COMPACT_HEIGHT = 24   # ... or below this many rows
+STRIP_WIDTH = 3       # width of the collapsed (auto-hidden) sidebar
+
+
+def expanded_sidebar_width(window_width: int) -> int:
+    """Full sidebar width, capped so Claude keeps at least SIDEBAR_MIN_INNER_WIDTH columns."""
+    return max(1, min(SIDEBAR_WIDTH, window_width - SIDEBAR_MIN_INNER_WIDTH))
 
 ANIMALS = [
     "otter", "lynx", "fox", "wolf", "bear", "wren", "robin", "hawk", "eagle", "falcon",

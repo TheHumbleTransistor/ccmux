@@ -95,6 +95,31 @@ Without this setting, the parent directories of repos that already have sessions
 are searched. `ccmux clone` uses the same list when `--into` is omitted and exactly
 one directory is configured.
 
+## Small Screens and the Auto-Hiding Sidebar
+
+The layout adapts to the window size, so the same workspace works from a desktop terminal and from a phone over
+SSH. tmux sizes the window to whichever terminal you typed in last.
+
+- **Compact (phone):** below 100 columns or 24 rows, the bash pane is hidden (its session keeps running) and the
+  sidebar becomes a one-line bar along the bottom: `☰` and a status dot per session. Tap it to open the session list
+  upward; picking a session closes it again.
+- **Full (desktop):** the sidebar is the left column and the bash pane is back along the bottom.
+- **Auto-hide:** when the sidebar isn't focused it shrinks to a thin strip of status dots (or the one-line bar);
+  click it to expand.
+
+```toml
+# ~/.ccmux/config.toml
+[sidebar]
+auto_hide = true      # false = the sidebar always stays full width
+strip_width = 3
+
+[layout]
+compact_width = 100   # below this many columns (or compact_height rows): compact layout
+compact_height = 24
+```
+
+Run `ccmux reload` after changing these.
+
 ## Worktree Configuration
 
 Drop a `ccmux.toml` in your repo root to run commands after worktree creation:

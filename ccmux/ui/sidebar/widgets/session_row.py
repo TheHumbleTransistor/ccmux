@@ -171,9 +171,26 @@ class SessionRow(Vertical):
             return ("│", "└── ", "")
         return ("│", "├── ", "│")
 
+    def set_strip(self, strip: bool) -> None:
+        """Collapsed (auto-hidden) sidebar: show only the status dot."""
+        if getattr(self, "_strip", False) == strip:
+            return
+        self._strip = strip
+        try:
+            self.query_one(".name", Static).update(self._format_name_text())
+        except Exception:
+            pass
+
     def _format_name_text(self) -> str:
         """Build the name text (without worktree suffix — that's a separate widget)."""
         branch_char = self._tree_chars()[1]
+        indicator = self.indicator_markup()
+        if getattr(self, "_strip", False):
+            return indicator
+        return f"{branch_char}{indicator} {self.session_name}"
+
+    def indicator_markup(self) -> str:
+        """The session's status dot, as Rich markup (also used by the sidebar's bottom bar)."""
         if self.status == "deactivated":
             indicator = "\u25cb"  # ○ grey
         elif self.status == "blocked":
@@ -183,7 +200,7 @@ class SessionRow(Vertical):
             indicator = f"[{color}]\u25cf[/]"  # ● animated green
         else:
             indicator = "\u25cf"  # ● grey (idle)
-        return f"{branch_char}{indicator} {self.session_name}"
+        return indicator
 
     def _tree_prefix(self) -> str:
         """Return the tree-drawing prefix for line3."""

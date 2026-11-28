@@ -356,3 +356,47 @@ RepoSessionsList {
 RepoSessionsList:last-of-type {
     margin-bottom: 0;
 }
+
+
+/* Auto-hidden sidebar (issue #70): a thin strip of status dots while the pane isn't focused */
+
+Screen.strip #title, Screen.strip #about-panel, Screen.strip #new-session-panel, Screen.strip #add-button,
+Screen.strip RepoHeader {
+    display: none;
+}
+
+Screen.strip SessionRow {
+    min-height: 1;
+    padding: 0;
+}
+
+Screen.strip SessionRow .line1, Screen.strip SessionRow .line3, Screen.strip SessionRow .line4,
+Screen.strip SessionRow .note-input, Screen.strip SessionRow .worktree-suffix, Screen.strip SessionRow .remove {
+    display: none;
+}
+
+Screen.strip SessionRow .line2 {
+    margin: 0;
+    content-align: center middle;
+}
+
+/* Compact layout (phone): the sidebar is a bar along the bottom. Collapsed it is one line, "☰ ● ● ●";
+   focused (tap) it grows upward and shows the list, without the big title. */
+
+#bar-line {
+    display: none;
+    height: 1;
+    padding: 0 1;
+}
+
+Screen.bar.strip #bar-line {
+    display: block;
+}
+
+Screen.bar #title {
+    display: none;
+}
+
+Screen.strip .no-sessions {
+    display: none;
+}

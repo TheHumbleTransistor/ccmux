@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Generator, Optional
 
+from ccmux.naming import COMPACT_HEIGHT, COMPACT_WIDTH, STRIP_WIDTH
+
 try:
     import tomllib
 except ModuleNotFoundError:
@@ -75,6 +77,33 @@ def get_workspace_dirs() -> list[Path]:
         if path.is_dir() and path not in dirs:
             dirs.append(path)
     return dirs
+
+
+@dataclass(frozen=True)
+class LayoutConfig:
+    """Adaptive layout settings: [layout] and the auto-hide keys of [sidebar] in config.toml."""
+    compact_width: int = COMPACT_WIDTH
+    compact_height: int = COMPACT_HEIGHT
+    auto_hide: bool = True
+    strip_width: int = STRIP_WIDTH
+
+
+def _positive_int(value, default: int) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else default
+
+
+def get_layout_config(user_config: Optional[dict] = None) -> LayoutConfig:
+    """Read the adaptive layout settings, falling back to defaults for missing or invalid values."""
+    cfg = load_user_config() if user_config is None else user_config
+    layout = cfg.get("layout", {}) if isinstance(cfg.get("layout"), dict) else {}
+    sidebar = cfg.get("sidebar", {}) if isinstance(cfg.get("sidebar"), dict) else {}
+    auto_hide = sidebar.get("auto_hide", True)
+    return LayoutConfig(
+        compact_width=_positive_int(layout.get("compact_width"), COMPACT_WIDTH),
+        compact_height=_positive_int(layout.get("compact_height"), COMPACT_HEIGHT),
+        auto_hide=auto_hide if isinstance(auto_hide, bool) else True,
+        strip_width=_positive_int(sidebar.get("strip_width"), STRIP_WIDTH),
+    )
 
 
 def _warn_deprecated_key(section: str, old_key: str, new_key: str) -> None:

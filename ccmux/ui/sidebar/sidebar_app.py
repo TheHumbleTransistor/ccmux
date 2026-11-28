@@ -16,7 +16,8 @@ from textual.geometry import Size
 from textual.widgets import Static
 
 from ccmux import state
-from ccmux.naming import INNER_SESSION
+from ccmux.config import get_layout_config
+from ccmux.naming import INNER_SESSION, expanded_sidebar_width
 from ccmux.ui.sidebar import repos, snapshot
 from ccmux.ui.sidebar.snapshot import DerivedSessionState, SessionSnapshot
 from ccmux.ui.sidebar.widgets import (
@@ -73,6 +74,7 @@ class SidebarApp(App):
         persist_prefs: bool = False,
         cli_runner: Callable[[list[str]], Awaitable[tuple[int, str]]] | None = None,
         workspace_dirs_fn: Callable[[], list[Path]] | None = None,
+        tmux_pane: str | None = None,
     ) -> None:
         super().__init__()
         self._snapshot_fn = snapshot_fn
@@ -93,8 +95,15 @@ class SidebarApp(App):
         self._refresh_lock = asyncio.Lock()
         self._session_list: Vertical | None = None
         self._about_visible = False
+        # Auto-hide (issue #70): a thin strip while the pane isn't focused. Only when given our tmux
+        # pane (the entry point passes $TMUX_PANE; tests and embedders don't, so they never resize panes).
+        self._layout = get_layout_config()
+        self._own_pane = tmux_pane
+        self._strip = False
+        self._width_timer = None
 
     def compose(self) -> ComposeResult:
+        yield Static("", id="bar-line")   # the collapsed bottom bar (compact layout): ☰ and a dot per session
         yield TitleBanner()
         self._session_list = Vertical(id="instance-list")
         yield self._session_list
@@ -111,6 +120,8 @@ class SidebarApp(App):
         # Schedule a deferred resize to catch SIGWINCH events lost during
         # pane setup (the panes are split/resized after the sidebar starts).
         self.set_timer(0.5, self._deferred_resize)
+        if self._auto_hide_enabled():
+            self.set_timer(0.8, self._collapse_if_inactive)
 
     def _deferred_resize(self) -> None:
         """Force a resize after pane splitting has completed."""
@@ -191,6 +202,97 @@ class SidebarApp(App):
         """Clear the repo group selection and hide the Add bar when the sidebar pane loses focus."""
         self._select_group(None)
         self.query_one(AddButton).hide()
+        if self._auto_hide_enabled() and self._view == "list":
+            self._set_strip(True)
+
+    def on_app_focus(self) -> None:
+        """The sidebar pane got focus (click, tap or keys): expand an auto-hidden sidebar."""
+        if self._auto_hide_enabled():
+            self._set_strip(False)
+
+    # -- auto-hide (issue #70) ----------------------------------------------
+
+    def _auto_hide_enabled(self) -> bool:
+        return self._layout.auto_hide and self._own_pane is not None
+
+    def _tmux(self, *args: str) -> str:
+        result = subprocess.run(["tmux", *args], capture_output=True, text=True)
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    def _collapse_if_inactive(self) -> None:
+        if self._tmux("display-message", "-t", self._own_pane, "-p", "#{pane_active}") == "0":
+            self._set_strip(True)
+
+    def _geometry(self) -> dict[str, int] | None:
+        keys = ("pane_width", "pane_height", "pane_at_bottom", "window_width", "window_height", "pane_active")
+        out = self._tmux("display-message", "-t", self._own_pane, "-p", " ".join(f"#{{{k}}}" for k in keys))
+        try:
+            return dict(zip(keys, (int(v) for v in out.split()), strict=True))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _is_bar(geo: dict[str, int]) -> bool:
+        """The compact layout puts the sidebar full width along the bottom."""
+        return geo["pane_at_bottom"] == 1 and geo["pane_width"] == geo["window_width"]
+
+    def _set_strip(self, strip: bool) -> None:
+        self._strip = strip
+        self.screen.set_class(strip, "strip")
+        for row in self.query(SessionRow):
+            row.set_strip(strip)
+        self._update_bar_line()
+        self._apply_bar_visibility()
+        self._apply_width()
+
+    def _apply_bar_visibility(self) -> None:
+        """Nothing to hide: the collapsed bar is 1 row tall and the ☰ line is the first widget, so the
+        list below it is simply out of view. (Toggling the list's display made the real terminal
+        repaint only partially when the bar opened.)"""
+
+    def _update_bar_line(self) -> None:
+        dots = " ".join(row.indicator_markup() for row in self.query(SessionRow))
+        self.query_one("#bar-line", Static).update(f"\u2630 {dots}")   # ☰
+
+    def _apply_width(self) -> None:
+        """Size our own tmux pane for the mode (only if it differs, so no resize loop).
+
+        Left column: strip_width when collapsed, full width when expanded. Bottom bar (compact
+        layout): 1 row when collapsed, most of the window when expanded, so it opens upward.
+        """
+        self._width_timer = None
+        if self._own_pane is None:   # not in a real tmux pane (tests, demo): nothing to resize
+            return
+        geo = self._geometry()
+        if geo is None:
+            return
+        # Focus events can be lost while tmux moves panes around: trust tmux about who's active.
+        if self._layout.auto_hide and self._strip != (geo["pane_active"] == 0):
+            self._strip = geo["pane_active"] == 0
+            self.screen.set_class(self._strip, "strip")
+            for row in self.query(SessionRow):
+                row.set_strip(self._strip)
+            self._update_bar_line()
+        bar = self._is_bar(geo)
+        if self.screen.has_class("bar") != bar:
+            self.screen.set_class(bar, "bar")
+        self._apply_bar_visibility()
+        if bar:
+            want = 1 if self._strip else max(1, min(geo["window_height"] - 4, max(10, geo["window_height"] * 2 // 3)))
+            if geo["pane_height"] != want:
+                self._tmux("resize-pane", "-t", self._own_pane, "-y", str(want))
+            return
+        want = self._layout.strip_width if self._strip else expanded_sidebar_width(geo["window_width"])
+        if geo["pane_width"] != want:
+            self._tmux("resize-pane", "-t", self._own_pane, "-x", str(want))
+
+    def on_resize(self, event: events.Resize) -> None:
+        """tmux redistributes widths when the window resizes (phone <-> desktop): re-assert ours."""
+        if not self._auto_hide_enabled():
+            return
+        if self._width_timer is not None:
+            self._width_timer.stop()
+        self._width_timer = self.set_timer(0.3, self._apply_width)
 
     async def _load_prefs(self) -> None:
         if not self._persist_prefs:
@@ -440,55 +542,64 @@ class SidebarApp(App):
             log.debug("refresh SKIPPED (already running) caller=%s", caller)
             return
         async with self._refresh_lock:
-            log.debug("refresh START caller=%s", caller)
+            try:
+                await self._refresh_sessions_locked(caller)
+            finally:
+                if self._strip:
+                    for row in self.query(SessionRow):
+                        row.set_strip(True)
+                    self._update_bar_line()
 
-            if self._snapshot_fn is not None:
-                snap = await self._snapshot_fn()
-            else:
-                snap = await snapshot.build_snapshot()
+    async def _refresh_sessions_locked(self, caller: str) -> None:
+        log.debug("refresh START caller=%s", caller)
 
-            # Compute derived state for each entry
-            derived = [
-                DerivedSessionState(
-                    snapshot=entry,
-                    status=computed[0],
-                    has_blocker_alert=computed[1],
+        if self._snapshot_fn is not None:
+            snap = await self._snapshot_fn()
+        else:
+            snap = await snapshot.build_snapshot()
+
+        # Compute derived state for each entry
+        derived = [
+            DerivedSessionState(
+                snapshot=entry,
+                status=computed[0],
+                has_blocker_alert=computed[1],
+            )
+            for entry in snap
+            for computed in [self._compute_session_state(entry)]
+        ]
+
+        if derived == self._last_derived:
+            log.debug("refresh SKIP (no change) caller=%s", caller)
+            return
+
+        old_derived = self._last_derived
+        self._last_derived = derived
+
+        if self._try_incremental_update(old_derived, derived):
+            log.debug("refresh INCREMENTAL caller=%s", caller)
+            return
+
+        log.debug("refresh REBUILD caller=%s", caller)
+        container = self._session_list
+        grouped = snapshot.order_groups(snapshot.group_by_repo(derived), self._repo_order)
+        if self._selected_repo not in grouped:
+            self._selected_repo = None
+        if not grouped:
+            new_widgets = [Static("  No sessions", classes="no-sessions")]
+        else:
+            display_names = snapshot.build_repo_display_names(grouped)
+            new_widgets = [
+                RepoSessionsList(
+                    repo_path, display_names[repo_path], entries,
+                    collapsed=repo_path in self._collapsed_repos,
+                    selected=repo_path == self._selected_repo,
+                    id=f"repo-group-{idx}",
                 )
-                for entry in snap
-                for computed in [self._compute_session_state(entry)]
+                for idx, (repo_path, entries) in enumerate(grouped.items())
             ]
-
-            if derived == self._last_derived:
-                log.debug("refresh SKIP (no change) caller=%s", caller)
-                return
-
-            old_derived = self._last_derived
-            self._last_derived = derived
-
-            if self._try_incremental_update(old_derived, derived):
-                log.debug("refresh INCREMENTAL caller=%s", caller)
-                return
-
-            log.debug("refresh REBUILD caller=%s", caller)
-            container = self._session_list
-            grouped = snapshot.order_groups(snapshot.group_by_repo(derived), self._repo_order)
-            if self._selected_repo not in grouped:
-                self._selected_repo = None
-            if not grouped:
-                new_widgets = [Static("  No sessions")]
-            else:
-                display_names = snapshot.build_repo_display_names(grouped)
-                new_widgets = [
-                    RepoSessionsList(
-                        repo_path, display_names[repo_path], entries,
-                        collapsed=repo_path in self._collapsed_repos,
-                        selected=repo_path == self._selected_repo,
-                        id=f"repo-group-{idx}",
-                    )
-                    for idx, (repo_path, entries) in enumerate(grouped.items())
-                ]
-            await container.remove_children()
-            await container.mount(*new_widgets)
+        await container.remove_children()
+        await container.mount(*new_widgets)
 
     def _try_incremental_update(
         self,
