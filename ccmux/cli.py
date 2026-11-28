@@ -32,6 +32,7 @@ from ccmux.session_ops import (
     do_session_which,
     stale_sessions_running,
 )
+from ccmux.session_layout import show_view, sync_layout, wait_for_settle
 from ccmux.state import get_tmux_session_version
 from ccmux.tmux_ops import check_tmux_installed, kill_all_ccmux_sessions
 
@@ -184,6 +185,15 @@ def reload() -> None:
     do_reload()
 
 
+@app.command(name="layout-sync", show=False)
+def layout_sync() -> None:
+    """Show or hide the bash pane for the current window size (run by a tmux hook)."""
+    try:
+        sync_layout()
+    except Exception:
+        pass   # a hook must never print into the user's terminal
+
+
 def check_claude_installed() -> bool:
     """Check if Claude Code CLI is available on PATH."""
     return shutil.which("claude") is not None
@@ -191,6 +201,19 @@ def check_claude_installed() -> bool:
 
 def main():
     """Main entry point for the CLI."""
+    # Internal command run by a tmux hook: no install checks, no upgrade prompt, never any output.
+    if sys.argv[1:2] == ["view"]:   # a mobile status-bar button (tmux binding): no checks, no output
+        try:
+            show_view(sys.argv[2] if len(sys.argv) > 2 else "agent")
+        except Exception:
+            pass
+        return
+    if sys.argv[1:2] == ["layout-sync"]:
+        if "--settle" in sys.argv[2:] and not wait_for_settle():
+            return   # a newer resize came in; its own run will apply the layout
+        layout_sync()
+        return
+
     if not check_tmux_installed():
         console.print("[red]Error:[/red] tmux is not installed or not found on PATH.", style="bold")
         console.print("\nInstall tmux for your platform:")

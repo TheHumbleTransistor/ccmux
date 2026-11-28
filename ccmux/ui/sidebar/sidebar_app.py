@@ -5,6 +5,7 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -16,6 +17,7 @@ from textual.geometry import Size
 from textual.widgets import Static
 
 from ccmux import state
+from ccmux.config import get_layout_config
 from ccmux.naming import INNER_SESSION
 from ccmux.ui.sidebar import repos, snapshot
 from ccmux.ui.sidebar.snapshot import DerivedSessionState, SessionSnapshot
@@ -73,6 +75,7 @@ class SidebarApp(App):
         persist_prefs: bool = False,
         cli_runner: Callable[[list[str]], Awaitable[tuple[int, str]]] | None = None,
         workspace_dirs_fn: Callable[[], list[Path]] | None = None,
+        tmux_pane: str | None = None,
     ) -> None:
         super().__init__()
         self._snapshot_fn = snapshot_fn
@@ -93,6 +96,12 @@ class SidebarApp(App):
         self._refresh_lock = asyncio.Lock()
         self._session_list: Vertical | None = None
         self._about_visible = False
+        # Auto-hide (issue #70): a thin strip while the pane isn't focused. Only when given our tmux
+        # pane (the entry point passes $TMUX_PANE; tests and embedders don't, so they never resize panes).
+        self._layout = get_layout_config()
+        self._desktop_auto_hide = self._layout.auto_hide   # About page toggle (saved pref) overrides it
+        self._own_pane = tmux_pane
+        self._strip = False
 
     def compose(self) -> ComposeResult:
         yield TitleBanner()
@@ -111,6 +120,7 @@ class SidebarApp(App):
         # Schedule a deferred resize to catch SIGWINCH events lost during
         # pane setup (the panes are split/resized after the sidebar starts).
         self.set_timer(0.5, self._deferred_resize)
+        self.set_timer(0.8, self._fit_look)
 
     def _deferred_resize(self) -> None:
         """Force a resize after pane splitting has completed."""
@@ -192,12 +202,58 @@ class SidebarApp(App):
         self._select_group(None)
         self.query_one(AddButton).hide()
 
+    # -- adaptive look (issue #70) ------------------------------------------
+    # tmux owns the geometry: `ccmux layout-sync` (run by tmux hooks on resize and focus changes)
+    # sizes this pane (and zooms one pane at a time on a phone). The sidebar only draws to fit.
+
+    def _tmux(self, *args: str) -> str:
+        result = subprocess.run(["tmux", *args], capture_output=True, text=True)
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    @staticmethod
+    def collapsed_for_size(width: int, strip_width: int) -> bool:
+        """A pane this narrow (the desktop auto-hide strip) shows only status dots."""
+        return width <= strip_width + 2
+
+    def _fit_look(self) -> None:
+        collapsed = self.collapsed_for_size(self.size.width, self._layout.strip_width)
+        if collapsed != self._strip:
+            self._set_strip(collapsed)
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.call_after_refresh(self._fit_look)
+
+    def _set_strip(self, strip: bool) -> None:
+        """Switch between the collapsed look (status dots) and the full list."""
+        self._strip = strip
+        self.screen.set_class(strip, "strip")
+        for row in self.query(SessionRow):
+            row.set_strip(strip)
+
+    def _request_layout(self) -> None:
+        """Ask ccmux to re-apply the layout now (e.g. after the About page toggle)."""
+        if self._own_pane is None:
+            return
+        subprocess.Popen([sys.executable, "-m", "ccmux", "layout-sync"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     async def _load_prefs(self) -> None:
         if not self._persist_prefs:
+            self.query_one(AboutPanel).set_auto_hide(self._desktop_auto_hide)
             return
         prefs = await asyncio.to_thread(state.get_sidebar_prefs)
         self._repo_order = prefs["repo_order"]
         self._collapsed_repos = set(prefs["collapsed_repos"])
+        if prefs.get("auto_hide") is not None:   # the About page setting overrides config.toml
+            self._desktop_auto_hide = prefs["auto_hide"]
+        self.query_one(AboutPanel).set_auto_hide(self._desktop_auto_hide)
+
+    async def on_about_panel_auto_hide_changed(self, message: AboutPanel.AutoHideChanged) -> None:
+        """The About page's toggle: save it, then have layout-sync apply it right away."""
+        self._desktop_auto_hide = message.value
+        if self._persist_prefs:
+            await asyncio.to_thread(state.update_sidebar_prefs, auto_hide=message.value)
+        self._request_layout()
 
     async def _save_prefs(self) -> None:
         if not self._persist_prefs:
@@ -440,55 +496,63 @@ class SidebarApp(App):
             log.debug("refresh SKIPPED (already running) caller=%s", caller)
             return
         async with self._refresh_lock:
-            log.debug("refresh START caller=%s", caller)
+            try:
+                await self._refresh_sessions_locked(caller)
+            finally:
+                if self._strip:
+                    for row in self.query(SessionRow):
+                        row.set_strip(True)
 
-            if self._snapshot_fn is not None:
-                snap = await self._snapshot_fn()
-            else:
-                snap = await snapshot.build_snapshot()
+    async def _refresh_sessions_locked(self, caller: str) -> None:
+        log.debug("refresh START caller=%s", caller)
 
-            # Compute derived state for each entry
-            derived = [
-                DerivedSessionState(
-                    snapshot=entry,
-                    status=computed[0],
-                    has_blocker_alert=computed[1],
+        if self._snapshot_fn is not None:
+            snap = await self._snapshot_fn()
+        else:
+            snap = await snapshot.build_snapshot()
+
+        # Compute derived state for each entry
+        derived = [
+            DerivedSessionState(
+                snapshot=entry,
+                status=computed[0],
+                has_blocker_alert=computed[1],
+            )
+            for entry in snap
+            for computed in [self._compute_session_state(entry)]
+        ]
+
+        if derived == self._last_derived:
+            log.debug("refresh SKIP (no change) caller=%s", caller)
+            return
+
+        old_derived = self._last_derived
+        self._last_derived = derived
+
+        if self._try_incremental_update(old_derived, derived):
+            log.debug("refresh INCREMENTAL caller=%s", caller)
+            return
+
+        log.debug("refresh REBUILD caller=%s", caller)
+        container = self._session_list
+        grouped = snapshot.order_groups(snapshot.group_by_repo(derived), self._repo_order)
+        if self._selected_repo not in grouped:
+            self._selected_repo = None
+        if not grouped:
+            new_widgets = [Static("  No sessions", classes="no-sessions")]
+        else:
+            display_names = snapshot.build_repo_display_names(grouped)
+            new_widgets = [
+                RepoSessionsList(
+                    repo_path, display_names[repo_path], entries,
+                    collapsed=repo_path in self._collapsed_repos,
+                    selected=repo_path == self._selected_repo,
+                    id=f"repo-group-{idx}",
                 )
-                for entry in snap
-                for computed in [self._compute_session_state(entry)]
+                for idx, (repo_path, entries) in enumerate(grouped.items())
             ]
-
-            if derived == self._last_derived:
-                log.debug("refresh SKIP (no change) caller=%s", caller)
-                return
-
-            old_derived = self._last_derived
-            self._last_derived = derived
-
-            if self._try_incremental_update(old_derived, derived):
-                log.debug("refresh INCREMENTAL caller=%s", caller)
-                return
-
-            log.debug("refresh REBUILD caller=%s", caller)
-            container = self._session_list
-            grouped = snapshot.order_groups(snapshot.group_by_repo(derived), self._repo_order)
-            if self._selected_repo not in grouped:
-                self._selected_repo = None
-            if not grouped:
-                new_widgets = [Static("  No sessions")]
-            else:
-                display_names = snapshot.build_repo_display_names(grouped)
-                new_widgets = [
-                    RepoSessionsList(
-                        repo_path, display_names[repo_path], entries,
-                        collapsed=repo_path in self._collapsed_repos,
-                        selected=repo_path == self._selected_repo,
-                        id=f"repo-group-{idx}",
-                    )
-                    for idx, (repo_path, entries) in enumerate(grouped.items())
-                ]
-            await container.remove_children()
-            await container.mount(*new_widgets)
+        await container.remove_children()
+        await container.mount(*new_widgets)
 
     def _try_incremental_update(
         self,
@@ -635,7 +699,17 @@ class SidebarApp(App):
                 )
             except Exception:
                 pass
-        # Focus the Claude Code pane in the outer session
+        # Focus the Claude Code pane in the outer session. In mobile mode (one pane at a time,
+        # zoomed) switch to the Agent view instead: a plain select-pane would un-zoom.
+        zoomed = await asyncio.to_thread(
+            subprocess.run, ["tmux", "display-message", "-t", ":0", "-p", "#{window_zoomed_flag}"],
+            capture_output=True, text=True,
+        )
+        if zoomed.stdout.strip() == "1":
+            await asyncio.to_thread(
+                subprocess.run, [sys.executable, "-m", "ccmux", "view", "agent"], capture_output=True,
+            )
+            return
         try:
             await asyncio.to_thread(
                 subprocess.run,

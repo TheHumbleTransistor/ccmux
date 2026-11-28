@@ -1716,6 +1716,7 @@ class TestSidebarPrefsPersistence:
         assert state.get_sidebar_prefs() == {
             "repo_order": ["/fake/beta", "/fake/alpha"],
             "collapsed_repos": ["/fake/alpha"],
+            "auto_hide": None,
         }
 
         app2 = SidebarApp(snapshot_fn=provider, poll_interval=60.0, persist_prefs=True)

@@ -1,0 +1,245 @@
+"""Adaptive layout (issue #70): the outer window's bash pane follows the window size.
+
+Runs against a throwaway tmux server (its own TMUX_TMPDIR, TMUX unset), never the user's sessions.
+"""
+
+import shutil
+import subprocess
+
+import pytest
+
+from ccmux import session_layout
+from ccmux.config import LayoutConfig, get_layout_config
+from ccmux.naming import BASH_SESSION, OUTER_SESSION
+
+pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not installed")
+
+CFG = LayoutConfig()
+
+
+def tmux(*args: str) -> str:
+    return subprocess.run(["tmux", *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+@pytest.fixture
+def outer(tmp_path, monkeypatch):
+    """An outer window like create_outer_session() builds: sidebar | inner over a full-width bash pane."""
+    sock = tmp_path / "tmux"
+    sock.mkdir()
+    monkeypatch.setenv("TMUX_TMPDIR", str(sock))
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.setattr(session_layout, "LAYOUT_LOCK", tmp_path / "layout.lock")
+    tmux("new-session", "-d", "-s", BASH_SESSION, "-x", "160", "-y", "45", "sleep 600")
+    tmux("new-session", "-d", "-s", OUTER_SESSION, "-x", "160", "-y", "45", "sleep 600 # ccmux.ui.sidebar")
+    tmux("split-window", "-t", f"{OUTER_SESSION}:0.0", "-v", "-l", "4", session_layout._bash_attach_command())
+    tmux("split-window", "-t", f"{OUTER_SESSION}:0.0", "-h", "-l", "50%", "sleep 600 # =ccmux-inner")
+    tmux("resize-pane", "-t", f"{OUTER_SESSION}:0.0", "-x", "41")
+    yield f"{OUTER_SESSION}:0"
+    subprocess.run(["tmux", "kill-server"], capture_output=True)
+
+
+def resize(target: str, w: int, h: int) -> None:
+    tmux("resize-window", "-t", target, "-x", str(w), "-y", str(h))
+
+
+def bash_pane(target: str):
+    return session_layout._find_bash_pane(target)
+
+
+def test_compact_decision():
+    assert session_layout.is_compact(45, 30, CFG)        # phone, portrait
+    assert session_layout.is_compact(110, 20, CFG)       # phone, landscape: too short
+    assert not session_layout.is_compact(160, 45, CFG)   # desktop
+    assert session_layout.is_compact(90, 45, LayoutConfig(compact_width=100))
+    assert not session_layout.is_compact(90, 45, LayoutConfig(compact_width=80))
+
+
+def test_expanded_sidebar_leaves_room_for_claude():
+    assert session_layout.expanded_sidebar_width(160) == 41
+    assert session_layout.expanded_sidebar_width(45) == 25
+    assert session_layout.expanded_sidebar_width(10) == 1
+
+
+def test_layout_config_defaults_and_overrides():
+    assert get_layout_config({}) == LayoutConfig(100, 24, False, 3)   # desktop auto-hide is off by default
+    got = get_layout_config({"layout": {"compact_width": 80, "compact_height": "x"},
+                             "sidebar": {"auto_hide": True, "strip_width": 0}})
+    assert got == LayoutConfig(compact_width=80, compact_height=24, auto_hide=True, strip_width=3)
+
+
+def geometry(pane: str) -> dict:
+    keys = ("pane_width", "pane_height", "pane_top", "pane_left", "pane_at_bottom", "window_width")
+    vals = tmux("display-message", "-t", pane, "-p", " ".join(f"#{{{k}}}" for k in keys)).split()
+    return dict(zip(keys, map(int, vals)))
+
+
+def panes(target: str) -> dict:
+    """pane id -> (width, height, left, top) of the window's layout."""
+    out = tmux("list-panes", "-t", target, "-F", "#{pane_id} #{pane_width} #{pane_height} #{pane_left} #{pane_top}")
+    return {p[0]: tuple(map(int, p[1:])) for p in (l.split() for l in out.splitlines())}
+
+
+def zoomed(target: str) -> bool:
+    return tmux("display-message", "-t", target, "-p", "#{window_zoomed_flag}") == "1"
+
+
+def shown(target: str) -> str:
+    return tmux("display-message", "-t", target, "-p", "#{pane_start_command}")
+
+
+def test_mobile_zooms_claude_and_shows_the_buttons(outer):
+    ids_before = set(panes(outer))
+    resize(outer, 60, 30)
+    assert session_layout.sync_layout(CFG) == "mobile"
+    assert zoomed(outer) and "=ccmux-inner" in shown(outer)          # Claude, full screen
+    assert tmux("show-options", "-v", "-t", OUTER_SESSION, "status") == "on"
+    assert tmux("show-options", "-w", "-v", "-t", outer, "@ccmux_view") == "agent"
+    assert set(panes(outer)) == ids_before                           # nothing killed or created
+    assert session_layout.sync_layout(CFG) == "unchanged"
+
+
+def test_view_buttons_switch_the_shown_pane(outer):
+    resize(outer, 60, 30)
+    session_layout.sync_layout(CFG)
+    for name, marker in (("projects", "ccmux.ui.sidebar"), ("terminal", "=ccmux-bash"), ("agent", "=ccmux-inner")):
+        assert session_layout.show_view(name)
+        assert zoomed(outer) and marker in shown(outer)
+        assert tmux("show-options", "-w", "-v", "-t", outer, "@ccmux_view") == name
+    assert session_layout.show_view("bash") and "=ccmux-bash" in shown(outer)   # old names still work
+    assert tmux("show-options", "-w", "-v", "-t", outer, "@ccmux_view") == "terminal"
+    assert not session_layout.show_view("nonsense")
+
+
+def test_desktop_again_restores_the_exact_layout(outer):
+    before = panes(outer)
+    resize(outer, 60, 30)
+    session_layout.sync_layout(CFG)
+    session_layout.show_view("projects")
+    resize(outer, 160, 45)
+    assert session_layout.sync_layout(CFG, auto_hide=False) == "desktop"
+    assert not zoomed(outer)
+    assert tmux("show-options", "-v", "-t", OUTER_SESSION, "status") == "off"
+    assert panes(outer) == before                                    # same panes, same geometry
+
+
+def test_mobile_resizes_never_touch_the_layout_underneath(outer):
+    resize(outer, 60, 30)
+    session_layout.sync_layout(CFG)
+    for w, h in ((58, 28), (61, 18), (55, 31)):   # keyboard opening, tiny nudges
+        resize(outer, w, h)
+        assert session_layout.sync_layout(CFG) == "unchanged"
+        assert zoomed(outer)
+
+
+def test_old_bottom_bar_layout_is_repaired_on_desktop(outer):
+    side = session_layout._find_sidebar_pane(outer)
+    bash = session_layout._find_bash_pane(outer)
+    tmux("kill-pane", "-t", bash)
+    others = [p for p in panes(outer) if p != side]
+    tmux("join-pane", "-d", "-f", "-v", "-l", "1", "-s", side, "-t", others[0])   # what the earlier build did
+    session_layout.sync_layout(CFG, auto_hide=False)
+    side_geo = panes(outer)[side]
+    assert side_geo[2] == 0 and side_geo[3] == 0 and side_geo[0] == 41   # left column again
+    assert session_layout._find_bash_pane(outer) is not None
+
+
+def test_status_buttons_format_has_a_click_range_per_pane():
+    fmt = session_layout._status_buttons_format()
+    for name in ("projects", "agent", "terminal"):
+        assert f"#[range=user|{name}]" in fmt and f"#{{==:#{{@ccmux_view}},{name}}}" in fmt
+    assert fmt.index("Projects") < fmt.index("Agent") < fmt.index("Terminal") and "#d7af5f" in fmt
+
+
+def test_view_buttons_binding_installed_for_ccmux_only(outer):
+    session_layout.install_view_buttons()
+    binding = tmux("list-keys", "-T", "root", "MouseDown1Status")
+    assert "ccmux view" in binding and "select-window" in binding   # other sessions keep the default
+    assert "range=user|agent" in tmux("show-options", "-v", "-t", OUTER_SESSION, "status-format[0]")
+
+
+def test_restart_sidebar_respawns_the_sidebar_not_pane_zero(outer, monkeypatch):
+    # Regression: in the compact layout the sidebar is the bottom bar, so pane 0 is Claude's pane.
+    # `ccmux reload` used to respawn ":0.0" and replaced the Claude view with a second sidebar.
+    monkeypatch.setattr(session_layout, "_sidebar_command", lambda: "sleep 601 # ccmux.ui.sidebar")
+    monkeypatch.setattr(session_layout, "_send_sigwinch_to_pane", lambda target: None)
+    resize(outer, 60, 30)
+    session_layout.sync_layout(CFG)
+    session_layout.show_view("agent")   # mobile: Claude (Agent) is the shown (zoomed, active) pane
+    assert session_layout.restart_sidebar()
+    starts = tmux("list-panes", "-t", outer, "-F", "#{pane_start_command}").splitlines()
+    assert sum("=ccmux-inner" in s for s in starts) == 1
+    assert sum("ccmux.ui.sidebar" in s for s in starts) == 1
+    assert any("sleep 601" in s for s in starts)   # the sidebar pane was the one respawned
+
+
+def test_desktop_strip_only_with_auto_hide(outer):
+    side = session_layout._find_sidebar_pane(outer)
+    inner = next(p for p in tmux("list-panes", "-t", outer, "-F", "#{pane_id}").splitlines() if p != side)
+    tmux("select-pane", "-t", inner)
+    session_layout.sync_layout(CFG, auto_hide=False)
+    assert geometry(side)["pane_width"] == 41          # off (the default): always full width
+    session_layout.sync_layout(CFG, auto_hide=True)
+    assert geometry(side)["pane_width"] == 3           # on: a strip while Claude has focus
+    tmux("select-pane", "-t", side)
+    session_layout.sync_layout(CFG, auto_hide=True)
+    assert geometry(side)["pane_width"] == 41          # clicked: expanded
+
+
+def test_desktop_auto_hide_pref_overrides_config():
+    from ccmux import state
+    assert session_layout.desktop_auto_hide(LayoutConfig(auto_hide=False)) is False
+    state.update_sidebar_prefs(auto_hide=True)
+    assert session_layout.desktop_auto_hide(LayoutConfig(auto_hide=False)) is True
+
+
+def test_layout_changes_keep_focus_on_claude(outer):
+    inner = session_layout._find_pane(outer, "=ccmux-inner")
+    tmux("select-pane", "-t", inner)
+    for w, h in ((60, 30), (160, 45), (60, 30), (160, 45)):
+        resize(outer, w, h)
+        session_layout.sync_layout(CFG, auto_hide=False)
+        assert tmux("display-message", "-t", outer, "-p", "#{pane_id}") == inner
+
+
+def test_no_outer_session_is_a_no_op(tmp_path, monkeypatch):
+    sock = tmp_path / "tmux"
+    sock.mkdir()
+    monkeypatch.setenv("TMUX_TMPDIR", str(sock))
+    monkeypatch.delenv("TMUX", raising=False)
+    assert session_layout.sync_layout(CFG) == "unchanged"
+
+
+def test_resize_burst_settles_to_the_last_request(tmp_path):
+    import threading, time
+    marker = tmp_path / "settle"
+    results = {}
+    def call(name, start):
+        time.sleep(start)
+        results[name] = session_layout.wait_for_settle(0.4, marker)
+    threads = [threading.Thread(target=call, args=(n, s)) for n, s in (("first", 0), ("second", 0.15))]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    assert results == {"first": False, "second": True}   # only the last of a burst applies the layout
+
+
+def test_resize_hook_waits_to_settle_but_focus_does_not(outer):
+    session_layout.install_layout_hook()
+    resized = tmux("show-hooks", "-w", "-t", outer)
+    assert "window-resized" in resized and "layout-sync --settle" in resized
+    focus_line = next(l for l in resized.splitlines() if l.startswith("pane-focus-in"))
+    assert "--settle" not in focus_line
+
+
+def test_notify_hook_survives_stale_sidebar_pid_files(tmp_path, monkeypatch):
+    # Regression: a dead sidebar's pid file made notify-sidebar.sh exit 1, and tmux printed
+    # "'…notify-sidebar.sh' returned 1" into the active pane on every window switch.
+    import os, subprocess
+    home = tmp_path / "home"
+    pids = home / ".ccmux" / "sidebar_pids"
+    pids.mkdir(parents=True)
+    dead = pids / "999999.pid"
+    dead.write_text("999999")
+    script = tmp_path / "notify.sh"
+    script.write_text(session_layout._build_hook_script())
+    p = subprocess.run(["sh", str(script)], env={**os.environ, "HOME": str(home)}, capture_output=True)
+    assert p.returncode == 0 and not dead.exists()

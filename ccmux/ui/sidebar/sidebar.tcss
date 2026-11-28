@@ -356,3 +356,65 @@ RepoSessionsList {
 RepoSessionsList:last-of-type {
     margin-bottom: 0;
 }
+
+
+/* Auto-hidden sidebar (issue #70): a thin strip of status dots while the pane isn't focused */
+
+Screen.strip #title, Screen.strip #about-panel, Screen.strip #new-session-panel, Screen.strip #add-button,
+Screen.strip RepoHeader {
+    display: none;
+}
+
+Screen.strip SessionRow {
+    min-height: 1;
+    padding: 0;
+}
+
+Screen.strip SessionRow .line1, Screen.strip SessionRow .line3, Screen.strip SessionRow .line4,
+Screen.strip SessionRow .note-input, Screen.strip SessionRow .worktree-suffix, Screen.strip SessionRow .remove {
+    display: none;
+}
+
+Screen.strip SessionRow .line2 {
+    margin: 0;
+    content-align: center middle;
+}
+
+Screen.strip .no-sessions {
+    display: none;
+}
+
+#about-settings-title {
+    margin-top: 1;
+}
+
+#about-auto-hide {
+    height: 1;
+    background: #1e1e1e;
+    color: #9e9e9e;
+    border: none;
+    padding: 0;
+}
+
+#about-auto-hide > .toggle--button {
+    color: #2a2a2a;
+    background: #2a2a2a;
+}
+
+#about-auto-hide.-on > .toggle--button {
+    color: #d7af5f;
+}
+
+#about-auto-hide > .toggle--label, #about-auto-hide:focus > .toggle--label {
+    background: #1e1e1e;
+    color: #bcbcbc;
+    text-style: none;
+}
+
+#about-panel {
+    scrollbar-size: 0 0;
+}
+
+#about-auto-hide-help {
+    margin-left: 4;
+}

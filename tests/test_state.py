@@ -597,7 +597,7 @@ class TestSidebarPrefs:
     """Tests for sidebar UI preference storage."""
 
     def test_defaults_when_unset(self, temp_state_dir):
-        assert state.get_sidebar_prefs() == {"repo_order": [], "collapsed_repos": []}
+        assert state.get_sidebar_prefs() == {"repo_order": [], "collapsed_repos": [], "auto_hide": None}
 
     def test_partial_updates_merge(self, temp_state_dir):
         state.update_sidebar_prefs(repo_order=["/a", "/b"])
@@ -605,6 +605,7 @@ class TestSidebarPrefs:
         assert state.get_sidebar_prefs() == {
             "repo_order": ["/a", "/b"],
             "collapsed_repos": ["/b"],
+            "auto_hide": None,
         }
 
     def test_prefs_do_not_disturb_sessions(self, temp_state_dir):

@@ -1,6 +1,7 @@
 """Allow running sidebar as a module: python -m ccmux.ui.sidebar"""
 
 import atexit
+import os
 import signal
 import sys
 
@@ -30,6 +31,7 @@ def main() -> None:
             on_select=provider.select,
             cli_runner=provider.run_cli,
             workspace_dirs_fn=provider.workspace_dirs,
+            tmux_pane=os.environ.get("TMUX_PANE"),
         )
         app.run()
         return
@@ -38,7 +40,7 @@ def main() -> None:
     write_pid_file()
     atexit.register(remove_pid_file)
 
-    app = SidebarApp(persist_prefs=True)
+    app = SidebarApp(persist_prefs=True, tmux_pane=os.environ.get("TMUX_PANE"))
     app.run()
 
 
