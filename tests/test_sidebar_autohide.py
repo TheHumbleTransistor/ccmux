@@ -12,55 +12,73 @@ def demo_app():
     return SidebarApp(snapshot_fn=make_demo_provider(), poll_interval=1.0)
 
 
-def test_auto_hide_only_inside_a_real_tmux_pane(demo_app):
-    # demo/test apps (persist_prefs=False) never resize panes
-    assert demo_app._own_pane is None and not demo_app._auto_hide_enabled()
+def test_sidebar_never_touches_tmux_without_its_pane(demo_app):
+    # only the entry point passes $TMUX_PANE; tests and the demo never query or resize panes
+    assert demo_app._own_pane is None
+
+
+def test_collapsed_look_follows_the_size_tmux_gives():
+    assert _App.collapsed_for_size(3, 40, strip_width=3)       # desktop strip
+    assert _App.collapsed_for_size(50, 1, strip_width=3)       # phone bar, closed
+    assert not _App.collapsed_for_size(41, 40, strip_width=3)  # desktop column
+    assert not _App.collapsed_for_size(50, 22, strip_width=3)  # phone bar, opened
+
+
+def _demo():
+    from tests.demo_sidebar import make_demo_provider
+    return SidebarApp(snapshot_fn=make_demo_provider(), poll_interval=1.0)
+
+
+def _names(app):
+    return [str(row.query_one(".name").render()) for row in app.query(SessionRow)]
 
 
 @pytest.mark.asyncio
-async def test_strip_shows_only_status_dots(demo_app):
-    async with demo_app.run_test(size=(41, 30)) as pilot:
-        app = pilot.app
-        rows = list(app.query(SessionRow))
-        assert rows and all(row.session_name in str(row.query_one(".name").render()) for row in rows)
-
-        app._set_strip(True)
-        await pilot.pause()
-        assert app.screen.has_class("strip")
-        assert app.query_one("#title").display is False
-        for row in rows:
-            text = str(row.query_one(".name").render())
-            assert row.session_name not in text and ("●" in text or "○" in text)
-
-        app._set_strip(False)
-        await pilot.pause()
+async def test_full_size_shows_names():
+    app = _demo()
+    async with app.run_test(size=(41, 30)) as pilot:
+        await pilot.pause(0.2)
         assert not app.screen.has_class("strip")
-        assert all(row.session_name in str(row.query_one(".name").render()) for row in rows)
+        rows = list(app.query(SessionRow))
+        assert rows and all(row.session_name in name for row, name in zip(rows, _names(app)))
 
 
 @pytest.mark.asyncio
-async def test_bottom_bar_line_has_menu_and_one_dot_per_session(demo_app):
-    async with demo_app.run_test(size=(60, 1)) as pilot:
-        app = pilot.app
+async def test_narrow_pane_shows_only_status_dots():
+    app = _demo()
+    async with app.run_test(size=(3, 30)) as pilot:   # tmux made it a strip
+        await pilot.pause(0.2)
+        assert app.screen.has_class("strip") and app.query_one("#title").display is False
+        for row, name in zip(app.query(SessionRow), _names(app)):
+            assert row.session_name not in name and ("\u25cf" in name or "\u25cb" in name)
+
+
+@pytest.mark.asyncio
+async def test_one_row_bar_shows_menu_and_a_dot_per_session():
+    app = _demo()
+    async with app.run_test(size=(60, 1)) as pilot:   # tmux made it the closed bottom bar
         app.screen.add_class("bar")
-        app._set_strip(True)
+        await pilot.pause(0.2)
+        app._fit_look()
         await pilot.pause()
         bar = app.query_one("#bar-line")
         text = str(bar.render())
-        assert text.startswith("☰")
-        assert text.count("●") + text.count("○") == len(app.query(SessionRow))
-        assert bar.display is True
+        assert bar.display is True and text.startswith("\u2630")
+        assert text.count("\u25cf") + text.count("\u25cb") == len(app.query(SessionRow))
         assert app.screen.children[0].id == "bar-line"   # first, so a 1-row pane shows only the ☰ line
 
-        app._set_strip(False)   # tapped: the bar expands upward and shows the list (no big title)
+
+@pytest.mark.asyncio
+async def test_opened_bar_shows_the_list_without_the_title():
+    app = _demo()
+    async with app.run_test(size=(60, 22)) as pilot:   # tmux opened the bar
+        app.screen.add_class("bar")
+        await pilot.pause(0.2)
+        app._fit_look()
         await pilot.pause()
-        assert bar.display is False and app.query_one("#title").display is False
+        assert not app.screen.has_class("strip")
+        assert app.query_one("#bar-line").display is False and app.query_one("#title").display is False
         assert app.query_one("#instance-list").display is True
-
-
-def test_is_bar_geometry():
-    assert _App._is_bar({"pane_width": 60, "pane_height": 1, "pane_at_bottom": 1, "window_width": 60, "window_height": 30, "pane_active": 0})
-    assert not _App._is_bar({"pane_width": 41, "pane_height": 40, "pane_at_bottom": 0, "window_width": 160, "window_height": 45, "pane_active": 1})
 
 
 @pytest.mark.asyncio
@@ -73,10 +91,9 @@ async def test_about_page_toggle_controls_desktop_auto_hide(demo_app):
         box.value = True
         await pilot.pause()
         assert app._desktop_auto_hide is True
-        app._set_strip(True)
-        box.value = False   # turning it off expands a collapsed sidebar right away
+        box.value = False
         await pilot.pause()
-        assert app._desktop_auto_hide is False and not app._strip
+        assert app._desktop_auto_hide is False
 
 
 def test_auto_hide_pref_defaults_to_unset(tmp_path, monkeypatch):

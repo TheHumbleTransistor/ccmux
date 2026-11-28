@@ -5,6 +5,7 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -17,7 +18,7 @@ from textual.widgets import Static
 
 from ccmux import state
 from ccmux.config import get_layout_config
-from ccmux.naming import INNER_SESSION, expanded_sidebar_width
+from ccmux.naming import INNER_SESSION
 from ccmux.ui.sidebar import repos, snapshot
 from ccmux.ui.sidebar.snapshot import DerivedSessionState, SessionSnapshot
 from ccmux.ui.sidebar.widgets import (
@@ -101,7 +102,6 @@ class SidebarApp(App):
         self._desktop_auto_hide = self._layout.auto_hide   # About page toggle (saved pref) overrides it
         self._own_pane = tmux_pane
         self._strip = False
-        self._width_timer = None
 
     def compose(self) -> ComposeResult:
         yield Static("", id="bar-line")   # the collapsed bottom bar (compact layout): ☰ and a dot per session
@@ -121,8 +121,7 @@ class SidebarApp(App):
         # Schedule a deferred resize to catch SIGWINCH events lost during
         # pane setup (the panes are split/resized after the sidebar starts).
         self.set_timer(0.5, self._deferred_resize)
-        if self._own_pane is not None:
-            self.set_timer(0.8, self._collapse_if_inactive)
+        self.set_timer(0.8, self._fit_look)
 
     def _deferred_resize(self) -> None:
         """Force a resize after pane splitting has completed."""
@@ -203,102 +202,55 @@ class SidebarApp(App):
         """Clear the repo group selection and hide the Add bar when the sidebar pane loses focus."""
         self._select_group(None)
         self.query_one(AddButton).hide()
-        if self._should_collapse() and self._view == "list":
-            self._set_strip(True)
 
-    def on_app_focus(self) -> None:
-        """The sidebar pane got focus (click, tap or keys): expand a collapsed sidebar."""
-        if self._own_pane is not None and self._strip:
-            self._set_strip(False)
-
-    # -- auto-hide (issue #70) ----------------------------------------------
-
-    def _auto_hide_enabled(self) -> bool:
-        """Desktop auto-hide is on and we can resize our own pane."""
-        return self._desktop_auto_hide and self._own_pane is not None
-
-    def _should_collapse(self) -> bool:
-        """When unfocused: the phone's bottom bar always collapses; the desktop column only with auto-hide."""
-        return self._own_pane is not None and (self.screen.has_class("bar") or self._desktop_auto_hide)
+    # -- adaptive look (issue #70) ------------------------------------------
+    # tmux owns the geometry: `ccmux layout-sync` (run by tmux hooks on resize and focus changes)
+    # moves and sizes this pane. The sidebar only draws to fit the size it's given.
 
     def _tmux(self, *args: str) -> str:
         result = subprocess.run(["tmux", *args], capture_output=True, text=True)
         return result.stdout.strip() if result.returncode == 0 else ""
 
-    def _collapse_if_inactive(self) -> None:
-        self._apply_width()   # learns whether we're the bar, and collapses if unfocused and allowed
-
-    def _geometry(self) -> dict[str, int] | None:
-        keys = ("pane_width", "pane_height", "pane_at_bottom", "window_width", "window_height", "pane_active")
-        out = self._tmux("display-message", "-t", self._own_pane, "-p", " ".join(f"#{{{k}}}" for k in keys))
-        try:
-            return dict(zip(keys, (int(v) for v in out.split()), strict=True))
-        except ValueError:
-            return None
+    def _in_bottom_bar(self) -> bool:
+        """True when tmux has this pane full width along the bottom (the compact layout's bar)."""
+        if self._own_pane is None:
+            return self.screen.has_class("bar")   # tests and the demo set the class directly
+        out = self._tmux("display-message", "-t", self._own_pane, "-p",
+                         "#{pane_at_bottom} #{pane_width} #{window_width}").split()
+        return len(out) == 3 and out[0] == "1" and out[1] == out[2]
 
     @staticmethod
-    def _is_bar(geo: dict[str, int]) -> bool:
-        """The compact layout puts the sidebar full width along the bottom."""
-        return geo["pane_at_bottom"] == 1 and geo["pane_width"] == geo["window_width"]
+    def collapsed_for_size(width: int, height: int, strip_width: int) -> bool:
+        """A pane this small shows the collapsed look: the dot strip (narrow) or the ☰ line (1 row)."""
+        return width <= strip_width + 2 or height <= 1
+
+    def _fit_look(self) -> None:
+        self.screen.set_class(self._in_bottom_bar(), "bar")
+        collapsed = self.collapsed_for_size(self.size.width, self.size.height, self._layout.strip_width)
+        if collapsed != self._strip:
+            self._set_strip(collapsed)
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.call_after_refresh(self._fit_look)
 
     def _set_strip(self, strip: bool) -> None:
+        """Switch between the collapsed look (dots / ☰ line) and the full list."""
         self._strip = strip
         self.screen.set_class(strip, "strip")
         for row in self.query(SessionRow):
             row.set_strip(strip)
         self._update_bar_line()
-        self._apply_bar_visibility()
-        self._apply_width()
-
-    def _apply_bar_visibility(self) -> None:
-        """Nothing to hide: the collapsed bar is 1 row tall and the ☰ line is the first widget, so the
-        list below it is simply out of view. (Toggling the list's display made the real terminal
-        repaint only partially when the bar opened.)"""
 
     def _update_bar_line(self) -> None:
         dots = " ".join(row.indicator_markup() for row in self.query(SessionRow))
         self.query_one("#bar-line", Static).update(f"\u2630 {dots}")   # ☰
 
-    def _apply_width(self) -> None:
-        """Size our own tmux pane for the mode (only if it differs, so no resize loop).
-
-        Left column: strip_width when collapsed, full width when expanded. Bottom bar (compact
-        layout): 1 row when collapsed, most of the window when expanded, so it opens upward.
-        """
-        self._width_timer = None
-        if self._own_pane is None:   # not in a real tmux pane (tests, demo): nothing to resize
-            return
-        geo = self._geometry()
-        if geo is None:
-            return
-        bar = self._is_bar(geo)
-        if self.screen.has_class("bar") != bar:
-            self.screen.set_class(bar, "bar")
-        # Focus events can be lost while tmux moves panes around: trust tmux about who's active.
-        want_strip = geo["pane_active"] == 0 and (bar or self._desktop_auto_hide)
-        if self._strip != want_strip:
-            self._strip = want_strip
-            self.screen.set_class(self._strip, "strip")
-            for row in self.query(SessionRow):
-                row.set_strip(self._strip)
-            self._update_bar_line()
-        self._apply_bar_visibility()
-        if bar:
-            want = 1 if self._strip else max(1, min(geo["window_height"] - 4, max(10, geo["window_height"] * 2 // 3)))
-            if geo["pane_height"] != want:
-                self._tmux("resize-pane", "-t", self._own_pane, "-y", str(want))
-            return
-        want = self._layout.strip_width if self._strip else expanded_sidebar_width(geo["window_width"])
-        if geo["pane_width"] != want:
-            self._tmux("resize-pane", "-t", self._own_pane, "-x", str(want))
-
-    def on_resize(self, event: events.Resize) -> None:
-        """tmux redistributes widths when the window resizes (phone <-> desktop): re-assert ours."""
+    def _request_layout(self) -> None:
+        """Ask ccmux to re-apply the layout now (e.g. after the About page toggle)."""
         if self._own_pane is None:
             return
-        if self._width_timer is not None:
-            self._width_timer.stop()
-        self._width_timer = self.set_timer(0.3, self._apply_width)
+        subprocess.Popen([sys.executable, "-m", "ccmux", "layout-sync"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     async def _load_prefs(self) -> None:
         if not self._persist_prefs:
@@ -312,12 +264,11 @@ class SidebarApp(App):
         self.query_one(AboutPanel).set_auto_hide(self._desktop_auto_hide)
 
     async def on_about_panel_auto_hide_changed(self, message: AboutPanel.AutoHideChanged) -> None:
-        """The About page's toggle: save it and apply it right away."""
+        """The About page's toggle: save it, then have layout-sync apply it right away."""
         self._desktop_auto_hide = message.value
-        if not message.value and self._strip:
-            self._set_strip(False)
         if self._persist_prefs:
             await asyncio.to_thread(state.update_sidebar_prefs, auto_hide=message.value)
+        self._request_layout()
 
     async def _save_prefs(self) -> None:
         if not self._persist_prefs:

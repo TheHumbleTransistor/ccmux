@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ccmux import state
 from ccmux.config import LayoutConfig, get_layout_config
 from ccmux.display import console
 from ccmux.naming import (
@@ -212,12 +213,15 @@ def _layout_sync_command() -> str:
 
 
 def install_layout_hook() -> None:
-    """Re-run the adaptive layout whenever the outer window changes size or a client attaches."""
+    """Re-run the adaptive layout when the outer window changes size, a client attaches, or focus moves."""
     cmd = f"run-shell -b '{_layout_sync_command()}'"
     # window-resized is a window hook: set on the window (-w); a session-level one never fires.
     subprocess.run(["tmux", "set-hook", "-w", "-t", f"{OUTER_SESSION}:0", "window-resized", cmd],
                    capture_output=True)
     set_hook(OUTER_SESSION, "client-attached", cmd)
+    # Focus changes (click, tap, keys) collapse/expand the sidebar. A pane hook, inherited from the window.
+    subprocess.run(["tmux", "set-hook", "-w", "-t", f"{OUTER_SESSION}:0", "pane-focus-in", cmd],
+                   capture_output=True)
 
 
 def restart_sidebar() -> bool:
@@ -414,13 +418,57 @@ def _move_sidebar(pane: str, target: str, bar: bool, window_width: int) -> None:
     subprocess.run(["tmux", *args], capture_output=True)
 
 
-def sync_layout(config: LayoutConfig | None = None) -> str:
-    """Fit the outer window's layout to its current size.
+def desktop_auto_hide(config: LayoutConfig) -> bool:
+    """Desktop auto-hide: the About page toggle (a saved sidebar pref) wins over config.toml."""
+    pref = state.get_sidebar_prefs().get("auto_hide")
+    return pref if pref is not None else config.auto_hide
+
+
+def bar_expanded_height(window_height: int) -> int:
+    """An opened bottom bar: two thirds of the window, at least 10 rows, leaving Claude 4."""
+    return max(1, min(window_height - 4, max(10, window_height * 2 // 3)))
+
+
+def sidebar_target_size(window: tuple[int, int], bar: bool, focused: bool,
+                        config: LayoutConfig, auto_hide: bool) -> tuple[str, int]:
+    """("-x" | "-y", size) for the sidebar pane: who has focus decides collapsed or expanded.
+
+    Bottom bar (compact): 1 row unless focused. Left column (full): full width, or the strip
+    when desktop auto-hide is on and it isn't focused.
+    """
+    width, height = window
+    if bar:
+        return "-y", bar_expanded_height(height) if focused else 1
+    if focused or not auto_hide:
+        return "-x", expanded_sidebar_width(width)
+    return "-x", config.strip_width
+
+
+def _fit_sidebar(target: str, active: str, size: tuple[int, int], config: LayoutConfig,
+                 auto_hide: bool) -> bool:
+    """Resize the sidebar pane for the current focus. Returns True if it changed."""
+    sidebar = _find_sidebar_pane(target)
+    if sidebar is None:
+        return False
+    bar = _sidebar_is_bar(sidebar)
+    flag, want = sidebar_target_size(size, bar, sidebar == active, config, auto_hide)
+    current = _tmux_out("display-message", "-t", sidebar, "-p",
+                        "#{pane_height}" if flag == "-y" else "#{pane_width}")
+    if current == str(want):
+        return False
+    subprocess.run(["tmux", "resize-pane", "-t", sidebar, flag, str(want)], capture_output=True)
+    return True
+
+
+def sync_layout(config: LayoutConfig | None = None, auto_hide: bool | None = None) -> str:
+    """Fit the outer window's layout to its current size and focus.
 
     Compact (a phone): no bash pane, and the sidebar becomes a 1-row bar along the bottom
     (it expands upward when focused). Full: the sidebar is the left column and the bash pane
-    runs full width along the bottom. Returns "compact", "full" or "unchanged". Serialized
-    with a lock so a burst of resize hooks can't race; each run re-reads the current size.
+    runs full width along the bottom. Then the sidebar is sized for who has focus: expanded
+    when focused, else collapsed (the bar always; the column only with desktop auto-hide).
+    Returns "compact", "full", "resized" (only the sidebar's size changed) or "unchanged".
+    Serialized with a lock so a burst of hooks can't race; each run re-reads the current state.
     """
     target = f"{OUTER_SESSION}:0"
     if not tmux_session_exists(OUTER_SESSION):
@@ -435,11 +483,15 @@ def sync_layout(config: LayoutConfig | None = None) -> str:
         width, _height = size
         active = _tmux_out("display-message", "-t", target, "-p", "#{pane_id}")
         try:
-            return _sync_locked(target, size, width, config)
+            result = _sync_locked(target, size, width, config)
         finally:
             # Moving or killing panes can shift focus; give it back to the pane the user was in.
             if active and _tmux_out("display-message", "-t", target, "-p", "#{pane_id}") != active:
                 subprocess.run(["tmux", "select-pane", "-t", active], capture_output=True)
+        hide = desktop_auto_hide(config) if auto_hide is None else auto_hide
+        if _fit_sidebar(target, active, size, config, hide) and result == "unchanged":
+            result = "resized"
+        return result
 
 
 def _sync_locked(target: str, size: tuple[int, int], width: int, config: LayoutConfig) -> str:

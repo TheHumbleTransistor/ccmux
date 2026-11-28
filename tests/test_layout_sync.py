@@ -102,7 +102,9 @@ def test_sidebar_moves_even_when_it_is_the_active_pane(outer):
     tmux("select-pane", "-t", side)
     resize(outer, 60, 30)
     session_layout.sync_layout(CFG)
-    assert geometry(side)["pane_height"] == 1 and geometry(side)["pane_width"] == 60
+    # it's focused, so the bar is open (full width along the bottom)
+    assert geometry(side)["pane_at_bottom"] == 1 and geometry(side)["pane_width"] == 60
+    assert geometry(side)["pane_height"] == session_layout.bar_expanded_height(30)
     resize(outer, 160, 45)
     session_layout.sync_layout(CFG)
     assert geometry(side)["pane_left"] == 0 and geometry(side)["pane_width"] == 41
@@ -121,6 +123,39 @@ def test_restart_sidebar_respawns_the_sidebar_not_pane_zero(outer, monkeypatch):
     assert sum("=ccmux-inner" in s for s in starts) == 1
     assert sum("ccmux.ui.sidebar" in s for s in starts) == 1
     assert any("sleep 601" in s for s in starts)   # the sidebar pane was the one respawned
+
+
+def test_focus_opens_and_closes_the_phone_bar(outer):
+    side = session_layout._find_sidebar_pane(outer)
+    inner = next(p for p in tmux("list-panes", "-t", outer, "-F", "#{pane_id}").splitlines() if p != side)
+    resize(outer, 60, 30)
+    session_layout.sync_layout(CFG)
+    tmux("select-pane", "-t", side)
+    assert session_layout.sync_layout(CFG) == "resized"
+    assert geometry(side)["pane_height"] == session_layout.bar_expanded_height(30) == 20
+    tmux("select-pane", "-t", inner)
+    session_layout.sync_layout(CFG)
+    assert geometry(side)["pane_height"] == 1
+
+
+def test_desktop_strip_only_with_auto_hide(outer):
+    side = session_layout._find_sidebar_pane(outer)
+    inner = next(p for p in tmux("list-panes", "-t", outer, "-F", "#{pane_id}").splitlines() if p != side)
+    tmux("select-pane", "-t", inner)
+    session_layout.sync_layout(CFG, auto_hide=False)
+    assert geometry(side)["pane_width"] == 41          # off (the default): always full width
+    session_layout.sync_layout(CFG, auto_hide=True)
+    assert geometry(side)["pane_width"] == 3           # on: a strip while Claude has focus
+    tmux("select-pane", "-t", side)
+    session_layout.sync_layout(CFG, auto_hide=True)
+    assert geometry(side)["pane_width"] == 41          # clicked: expanded
+
+
+def test_desktop_auto_hide_pref_overrides_config():
+    from ccmux import state
+    assert session_layout.desktop_auto_hide(LayoutConfig(auto_hide=False)) is False
+    state.update_sidebar_prefs(auto_hide=True)
+    assert session_layout.desktop_auto_hide(LayoutConfig(auto_hide=False)) is True
 
 
 def test_layout_changes_keep_focus(outer):
