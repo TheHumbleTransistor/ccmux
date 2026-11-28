@@ -173,3 +173,24 @@ def test_no_outer_session_is_a_no_op(tmp_path, monkeypatch):
     monkeypatch.setenv("TMUX_TMPDIR", str(sock))
     monkeypatch.delenv("TMUX", raising=False)
     assert session_layout.sync_layout(CFG) == "unchanged"
+
+
+def test_resize_burst_settles_to_the_last_request(tmp_path):
+    import threading, time
+    marker = tmp_path / "settle"
+    results = {}
+    def call(name, start):
+        time.sleep(start)
+        results[name] = session_layout.wait_for_settle(0.4, marker)
+    threads = [threading.Thread(target=call, args=(n, s)) for n, s in (("first", 0), ("second", 0.15))]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    assert results == {"first": False, "second": True}   # only the last of a burst applies the layout
+
+
+def test_resize_hook_waits_to_settle_but_focus_does_not(outer):
+    session_layout.install_layout_hook()
+    resized = tmux("show-hooks", "-w", "-t", outer)
+    assert "window-resized" in resized and "layout-sync --settle" in resized
+    focus_line = next(l for l in resized.splitlines() if l.startswith("pane-focus-in"))
+    assert "--settle" not in focus_line

@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from ccmux import state
@@ -43,6 +44,8 @@ from ccmux.ui.tmux import (
 
 HOOKS_DIR = Path.home() / ".ccmux" / "hooks"
 LAYOUT_LOCK = Path.home() / ".ccmux" / "layout.lock"
+LAYOUT_SETTLE_FILE = Path.home() / ".ccmux" / "layout-settle"
+RESIZE_SETTLE_SECONDS = 1.0   # apply the layout only once the window has stopped resizing this long
 
 
 def _send_sigwinch_to_pane(target: str) -> None:
@@ -215,8 +218,11 @@ def _layout_sync_command() -> str:
 def install_layout_hook() -> None:
     """Re-run the adaptive layout when the outer window changes size, a client attaches, or focus moves."""
     cmd = f"run-shell -b '{_layout_sync_command()}'"
+    # Resizes come in bursts while a window edge is dragged (or a phone keyboard animates): wait until
+    # the size has settled, so the panes are rearranged once, after the terminal has finished redrawing.
     # window-resized is a window hook: set on the window (-w); a session-level one never fires.
-    subprocess.run(["tmux", "set-hook", "-w", "-t", f"{OUTER_SESSION}:0", "window-resized", cmd],
+    settle_cmd = f"run-shell -b '{_layout_sync_command()} --settle'"
+    subprocess.run(["tmux", "set-hook", "-w", "-t", f"{OUTER_SESSION}:0", "window-resized", settle_cmd],
                    capture_output=True)
     set_hook(OUTER_SESSION, "client-attached", cmd)
     # Focus changes (click, tap, keys) collapse/expand the sidebar. A pane hook, inherited from the window.
@@ -523,3 +529,19 @@ def _sync_locked(target: str, size: tuple[int, int], width: int, config: LayoutC
         changed = True
     return "full" if changed else "unchanged"
 
+
+
+def wait_for_settle(delay: float = RESIZE_SETTLE_SECONDS, marker: Path | None = None) -> bool:
+    """Debounce: record this request, wait *delay*, and return True only if no newer request came in.
+
+    Each resize hook run calls this; during a burst of resizes only the last caller proceeds.
+    """
+    marker = marker or LAYOUT_SETTLE_FILE
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    token = f"{os.getpid()}-{time.monotonic_ns()}"
+    marker.write_text(token)
+    time.sleep(delay)
+    try:
+        return marker.read_text() == token
+    except OSError:
+        return False

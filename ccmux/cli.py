@@ -32,7 +32,7 @@ from ccmux.session_ops import (
     do_session_which,
     stale_sessions_running,
 )
-from ccmux.session_layout import sync_layout
+from ccmux.session_layout import sync_layout, wait_for_settle
 from ccmux.state import get_tmux_session_version
 from ccmux.tmux_ops import check_tmux_installed, kill_all_ccmux_sessions
 
@@ -203,6 +203,8 @@ def main():
     """Main entry point for the CLI."""
     # Internal command run by a tmux hook: no install checks, no upgrade prompt, never any output.
     if sys.argv[1:2] == ["layout-sync"]:
+        if "--settle" in sys.argv[2:] and not wait_for_settle():
+            return   # a newer resize came in; its own run will apply the layout
         layout_sync()
         return
 
