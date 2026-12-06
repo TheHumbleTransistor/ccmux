@@ -94,29 +94,48 @@ def install_inner_hook() -> None:
     script_path.write_text(script_content)
     script_path.chmod(0o755)
 
-    set_hook(INNER_SESSION, "alert-bell",
-             f"run-shell '{script_path}'")
-    set_hook(INNER_SESSION, "after-select-window",
-             f"run-shell '{script_path}'")
-    set_hook(INNER_SESSION, "alert-activity",
-             f"run-shell '{script_path}'")
+    # -b: tmux must never wait on the script. Blocking hooks piled up 728 deep and
+    # exhausted the task limit, crashing every session (#76). The script serializes itself.
+    for hook_name in ("alert-bell", "after-select-window", "alert-activity"):
+        set_hook(INNER_SESSION, hook_name, f"run-shell -b '{script_path}'")
 
 
 def _build_hook_script() -> str:
     """Build the shell script content for the inner hook."""
     return f"""\
 #!/bin/sh
+# One copy at a time: a burst of alerts must not fork hundreds of copies (#76).
+LOCK="$HOME/.ccmux/hooks/.notify-sidebar.lock"
+if command -v flock >/dev/null 2>&1 && mkdir -p "${{LOCK%/*}}" 2>/dev/null; then
+    exec 9>"$LOCK"
+    flock -w 3 9 || exit 0
+fi
+# Never let a tmux server that stops answering hold a copy forever.
+if command -v timeout >/dev/null 2>&1; then
+    tmux() {{ timeout 5 tmux "$@"; }}  # timeout execs the binary, not this function
+fi
 WIN=$(tmux display-message -t "{INNER_SESSION}" -p '#{{window_name}}' 2>/dev/null)
 if [ -n "$WIN" ]; then
-    if ! tmux select-window -t "{BASH_SESSION}:$WIN" 2>/dev/null; then
+    # Find the bash window by @ccmux_sid, else by exact name, and select it by id. Never by
+    # name: a failed name select used to create a duplicate, which made the next one
+    # ambiguous, and so on (#76).
+    SID=$(tmux display-message -t "{INNER_SESSION}" -p '#{{@ccmux_sid}}' 2>/dev/null)
+    BWIN=""
+    [ -n "$SID" ] && BWIN=$(tmux list-windows -t "={BASH_SESSION}" -F '#{{window_id}} #{{@ccmux_sid}}' 2>/dev/null \
+        | awk -v sid="$SID" '$2 == sid {{ print $1; exit }}')
+    [ -z "$BWIN" ] && BWIN=$(tmux list-windows -t "={BASH_SESSION}" -F '#{{window_id}} #{{window_name}}' 2>/dev/null \
+        | awk -v name="$WIN" 'substr($0, index($0, " ") + 1) == name {{ print $1; exit }}')
+    if [ -n "$BWIN" ]; then
+        tmux select-window -t "$BWIN" 2>/dev/null
+    else
         DIR=$(tmux display-message -t "{INNER_SESSION}" -p '#{{pane_current_path}}' 2>/dev/null)
         [ -z "$DIR" ] && DIR="$HOME"
-        tmux new-window -t "{BASH_SESSION}" -n "$WIN" -c "$DIR" \
-            "export CCMUX_SESSION=$WIN; export COLORTERM=truecolor; while true; do \\$SHELL; done" 2>/dev/null
-        tmux set-option -w -t "{BASH_SESSION}:$WIN" window-style 'bg=#1e1e1e' 2>/dev/null
-        SID=$(tmux display-message -t "{INNER_SESSION}" -p '#{{@ccmux_sid}}' 2>/dev/null)
-        [ -n "$SID" ] && tmux set-option -w -t "{BASH_SESSION}:$WIN" @ccmux_sid "$SID" 2>/dev/null
-        tmux select-window -t "{BASH_SESSION}:$WIN" 2>/dev/null
+        BWIN=$(tmux new-window -P -F '#{{window_id}}' -t "={BASH_SESSION}:" -n "$WIN" -c "$DIR" \
+            "export CCMUX_SESSION=$WIN; export COLORTERM=truecolor; while true; do \\$SHELL; done" 2>/dev/null)
+        if [ -n "$BWIN" ]; then
+            tmux set-option -w -t "$BWIN" window-style 'bg=#1e1e1e' 2>/dev/null
+            [ -n "$SID" ] && tmux set-option -w -t "$BWIN" @ccmux_sid "$SID" 2>/dev/null
+        fi
     fi
 fi
 # The mobile status bar's "repo: session" label (outer window option @ccmux_label).

@@ -286,3 +286,75 @@ def test_tabs_width_matches_the_format():
     right = fmt.split("#[align=right", 1)[1]
     visible = re.sub(r"#\[[^\]]*\]|#\{\?[^,]*\},[^}]*\},[^}]*\}", "", right.split("]", 1)[1])
     assert len(visible) == session_layout.TABS_WIDTH, repr(visible)
+
+
+# --- notify-sidebar.sh pile-up (issue #76) ---------------------------------------------------
+
+def _run_hook(tmp_path, timeout=20):
+    import os
+    script = tmp_path / "notify.sh"
+    script.write_text(session_layout._build_hook_script())
+    env = {**os.environ, "HOME": str(tmp_path)}
+    return subprocess.run(["sh", str(script)], env=env, capture_output=True, timeout=timeout)
+
+
+def _bash_windows():
+    return tmux("list-windows", "-t", f"={BASH_SESSION}", "-F", "#{window_id} #{@ccmux_sid} #{window_name}").splitlines()
+
+
+def test_hook_selects_bash_window_by_sid_even_with_duplicate_names(outer, tmp_path):
+    # Duplicate names made `select-window -t ccmux-bash:<name>` ambiguous; the old fallback
+    # then created yet another window with that name.
+    _inner_session("condor")
+    tmux("set-option", "-w", "-t", "ccmux-inner:condor", "@ccmux_sid", "7")
+    tmux("new-window", "-d", "-t", BASH_SESSION, "-n", "condor", "sleep 600")
+    target = tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", BASH_SESSION, "-n", "condor", "sleep 600")
+    tmux("set-option", "-w", "-t", target, "@ccmux_sid", "7")
+    before = _bash_windows()
+    assert _run_hook(tmp_path).returncode == 0
+    assert _bash_windows() == before
+    assert tmux("display-message", "-t", f"={BASH_SESSION}:", "-p", "#{window_id}") == target
+
+
+def test_hook_creates_a_missing_bash_window_only_once(outer, tmp_path):
+    _inner_session("springbok")
+    tmux("set-option", "-w", "-t", "ccmux-inner:springbok", "@ccmux_sid", "9")
+    for _ in range(3):
+        assert _run_hook(tmp_path).returncode == 0
+    made = [w for w in _bash_windows() if w.endswith(" springbok")]
+    assert len(made) == 1 and made[0].split()[1] == "9"
+
+
+def test_hook_finds_a_window_without_sid_by_exact_name(outer, tmp_path):
+    _inner_session("marlin")   # no @ccmux_sid (older sessions)
+    target = tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", BASH_SESSION, "-n", "marlin", "sleep 600")
+    tmux("new-window", "-d", "-t", BASH_SESSION, "-n", "marlin-2", "sleep 600")
+    before = _bash_windows()
+    assert _run_hook(tmp_path).returncode == 0
+    assert _bash_windows() == before
+    assert tmux("display-message", "-t", f"={BASH_SESSION}:", "-p", "#{window_id}") == target
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="flock not installed")
+def test_hook_gives_up_quietly_when_another_copy_holds_the_lock(tmp_path):
+    import time
+    lock = tmp_path / ".ccmux" / "hooks" / ".notify-sidebar.lock"
+    lock.parent.mkdir(parents=True)
+    holder = subprocess.Popen(["flock", str(lock), "sleep", "30"])
+    try:
+        time.sleep(0.3)
+        start = time.monotonic()
+        p = _run_hook(tmp_path)
+        assert p.returncode == 0 and time.monotonic() - start < 10
+    finally:
+        holder.kill()
+
+
+def test_inner_hooks_never_block_tmux(outer, tmp_path, monkeypatch):
+    _inner_session()
+    monkeypatch.setattr(session_layout, "HOOKS_DIR", tmp_path / "hooks")
+    session_layout.install_inner_hook()
+    hooks = tmux("show-hooks", "-t", "ccmux-inner")
+    for name in ("alert-bell", "after-select-window", "alert-activity"):
+        line = next(l for l in hooks.splitlines() if l.startswith(name))
+        assert "run-shell -b" in line, line
