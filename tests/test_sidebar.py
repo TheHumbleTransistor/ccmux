@@ -914,19 +914,19 @@ class TestInstallInnerHook:
         bell_call = mock_set_hook.call_args_list[0]
         assert bell_call[0][0] == "ccmux-inner"
         assert bell_call[0][1] == "alert-bell"
-        assert "run-shell" in bell_call[0][2]
+        assert "run-shell -b" in bell_call[0][2]
         assert "@ccmux_bell" not in bell_call[0][2]
 
         select_call = mock_set_hook.call_args_list[1]
         assert select_call[0][0] == "ccmux-inner"
         assert select_call[0][1] == "after-select-window"
-        assert "run-shell" in select_call[0][2]
+        assert "run-shell -b" in select_call[0][2]
         assert "@ccmux_bell" not in select_call[0][2]
 
         activity_call = mock_set_hook.call_args_list[2]
         assert activity_call[0][0] == "ccmux-inner"
         assert activity_call[0][1] == "alert-activity"
-        assert "run-shell" in activity_call[0][2]
+        assert "run-shell -b" in activity_call[0][2]
         assert "@ccmux_bell" not in activity_call[0][2]
 
     @mock.patch("ccmux.session_layout.unset_hook")
