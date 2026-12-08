@@ -242,7 +242,7 @@ class SessionRow(Vertical):
             show_cursor=False,
             show_line_numbers=False,
             tab_behavior="focus",
-            classes="note-input",
+            classes="note-input" if self.is_last else "note-input tree",
             id=f"note-input-{self.session_name}",
         )
         if not self.note:

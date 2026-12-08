@@ -244,9 +244,19 @@ SessionRow .note-input {
     overflow: hidden;
 }
 
+SessionRow .note-input.tree {
+    margin: 0 1 0 0;
+    padding: 0 0 0 5;
+    border-left: solid #9e9e9e;
+}
+
 SessionRow.current .note-input {
     max-height: 100%;
     color: #444444;
+}
+
+SessionRow.current .note-input.tree {
+    border-left: solid #1e1e1e;
 }
 
 SessionRow .note-input.editing {
