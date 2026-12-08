@@ -1981,6 +1981,31 @@ class TestNewSessionPanel:
             assert not button.shown
 
 
+class TestNoteTreeLine:
+    """Note rows carry the tree connector except on a repo's last session."""
+
+    @pytest.mark.asyncio
+    async def test_note_rows_keep_the_connector(self):
+        async def provider():
+            return [
+                SessionSnapshot("alpha", "/fake/alpha", "fox", "main", True, False, None,
+                                session_id=1, note="first note"),
+                SessionSnapshot("alpha", "/fake/alpha", "bear", "worktree", True, False, None,
+                                session_id=2, note="last note"),
+            ]
+
+        app = SidebarApp(snapshot_fn=provider, poll_interval=60.0, on_select=lambda name: None)
+        async with app.run_test(size=(40, 30)) as pilot:
+            first = pilot.app.query_one("#note-input-fox")
+            last = pilot.app.query_one("#note-input-bear")
+            assert first.has_class("tree") and not last.has_class("tree")
+            assert first.styles.border_left[0] == "solid"
+            assert last.styles.border_left[0] == ""
+            branch_line = pilot.app.query_one("#sess-fox").query_one(".line3")
+            assert first.content_region.x == branch_line.region.x + 6
+            assert last.content_region.x == first.content_region.x
+
+
 class TestCountUncommittedChanges:
     @mock.patch("ccmux.ui.sidebar.snapshot.subprocess.run")
     def test_counts_status_lines(self, mock_run):
