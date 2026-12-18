@@ -9,6 +9,7 @@ from rich.table import Table
 
 from ccmux import state
 from ccmux.git_ops import get_branch_name
+from ccmux.notes import note_plain, note_text
 from ccmux.naming import is_session_window_active
 
 console = Console()
@@ -73,15 +74,16 @@ def _build_session_row(sess) -> dict:
         tmux_window_name = _get_window_display_name(sess.tmux_cc_window_id)
         status = "[green]\u25cf Active[/green]"
 
-    note_text = sess.note or ""
-    if len(note_text) > 30:
-        note_text = note_text[:27] + "..."
+    note = note_text(sess.note or "")
+    if len(note_plain(sess.note or "")) > 30:
+        note.truncate(27)
+        note.append("...")
 
     return {
         "repo_name": repo_name,
         "session_type": session_type,
         "branch": branch,
-        "note": note_text,
+        "note": note,
         "status": status,
         "tmux_window_name": tmux_window_name,
         "is_active": is_active,

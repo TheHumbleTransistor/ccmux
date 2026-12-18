@@ -1996,8 +1996,8 @@ class TestNoteTreeLine:
 
         app = SidebarApp(snapshot_fn=provider, poll_interval=60.0, on_select=lambda name: None)
         async with app.run_test(size=(40, 30)) as pilot:
-            first = pilot.app.query_one("#note-input-fox")
-            last = pilot.app.query_one("#note-input-bear")
+            first = pilot.app.query_one("#note-view-fox")
+            last = pilot.app.query_one("#note-view-bear")
             assert first.has_class("tree") and not last.has_class("tree")
             assert first.styles.border_left[0] == "solid"
             assert last.styles.border_left[0] == ""
@@ -2159,3 +2159,40 @@ class TestSessionRemoval:
             await pilot.pause(0.5)
             assert not _group(pilot.app, "/fake/alpha").selected
             assert not row.remove_shown
+
+
+class TestNoteLinks:
+    """Notes render Markdown links as labels; the editor shows the raw text."""
+
+    @pytest.mark.asyncio
+    async def test_note_view_shows_labels_and_editor_shows_raw(self):
+        raw = "[FW-1234](https://linear.app/x/issue/FW-1234) [#1600](https://github.com/o/r/pull/1600)\nreview pending"
+
+        async def provider():
+            return [
+                SessionSnapshot("alpha", "/fake/alpha", "fox", "main", True, False, None, session_id=1, note=raw),
+                SessionSnapshot("alpha", "/fake/alpha", "bear", "worktree", True, False, None, session_id=2),
+            ]
+
+        app = SidebarApp(snapshot_fn=provider, poll_interval=60.0, on_select=lambda name: None)
+        async with app.run_test(size=(40, 30)) as pilot:
+            view = pilot.app.query_one("#note-view-fox", Static)
+            editor = pilot.app.query_one("#note-input-fox")
+            assert view.display and not editor.display
+            assert view.content.plain == "FW-1234 #1600\nreview pending"
+            assert [span.style.link for span in view.content.spans if span.style.link] == [
+                "https://linear.app/x/issue/FW-1234", "https://github.com/o/r/pull/1600",
+            ]
+            assert view.styles.max_height.value == 4
+            assert view.has_class("tree")
+
+            await pilot.click("#sess-fox")
+            await pilot.click("#sess-fox")
+            await pilot.pause()
+            assert editor.display and not view.display
+            assert editor.text == raw
+
+            await pilot.press("tab")
+            await pilot.pause()
+            assert view.display and not editor.display
+            assert view.content.plain == "FW-1234 #1600\nreview pending"
