@@ -9,6 +9,7 @@ from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.widgets import Static, TextArea
 
+from ccmux.notes import note_text
 from ccmux.ui.sidebar.widgets.offsets import cells_offset
 
 EDIT_INACTIVITY_TIMEOUT = 10  # seconds before auto-saving an open note editor
@@ -234,6 +235,13 @@ class SessionRow(Vertical):
                 yield Static(f"+{self.lines_added}", classes="additions")
             if self.lines_removed:
                 yield Static(f"-{self.lines_removed}", classes="deletions")
+        note_view = Static(
+            note_text(self.note),
+            classes="note-view" if self.is_last else "note-view tree",
+            id=f"note-view-{self.session_name}",
+        )
+        note_view.display = bool(self.note)
+        yield note_view
         note_input = NoteInput(
             self.note,
             soft_wrap=True,
@@ -245,8 +253,7 @@ class SessionRow(Vertical):
             classes="note-input" if self.is_last else "note-input tree",
             id=f"note-input-{self.session_name}",
         )
-        if not self.note:
-            note_input.display = False
+        note_input.display = False
         yield note_input
         yield Static(tail, classes="line4")
         remove_box = self._RemoveBox("Remove", classes="remove")
@@ -386,9 +393,8 @@ class SessionRow(Vertical):
         if note != self.note and not self._editing:
             self.note = note
             try:
-                ni = self.query_one(f"#note-input-{self.session_name}", NoteInput)
-                ni.load_text(note)
-                ni.display = bool(note)
+                self._refresh_note_view()
+                self.query_one(f"#note-input-{self.session_name}", NoteInput).load_text(note)
             except Exception:
                 pass
         if is_shallow != self.is_shallow:
@@ -413,14 +419,20 @@ class SessionRow(Vertical):
         else:
             self.post_message(self.Selected(self.session_name, self.session_id))
 
+    def _refresh_note_view(self) -> None:
+        view = self.query_one(f"#note-view-{self.session_name}", Static)
+        view.update(note_text(self.note))
+        view.display = bool(self.note)
+
     def _enter_edit_mode(self) -> None:
-        """Enable editing on the always-mounted NoteInput."""
+        """Swap the rendered note for the raw-text editor."""
         self._editing = True
         try:
             note_input = self.query_one(f"#note-input-{self.session_name}", NoteInput)
         except Exception:
             self._editing = False
             return
+        self.query_one(f"#note-view-{self.session_name}").display = False
         note_input.display = True
         note_input.read_only = False
         note_input.show_cursor = True
@@ -445,7 +457,7 @@ class SessionRow(Vertical):
         self.save_and_close_editor()
 
     def _exit_edit_mode(self, new_note: str | None = None) -> None:
-        """Switch the NoteInput back to read-only display mode."""
+        """Hide the editor and show the rendered note again."""
         self._editing = False
         if self._edit_timeout_timer is not None:
             self._edit_timeout_timer.stop()
@@ -461,7 +473,8 @@ class SessionRow(Vertical):
         note_input.remove_class("editing")
         note_input.load_text(self.note)
         note_input.move_cursor((0, 0))
-        note_input.display = bool(self.note)
+        note_input.display = False
+        self._refresh_note_view()
 
         def _scroll_top() -> None:
             note_input.scroll_home(animate=False)

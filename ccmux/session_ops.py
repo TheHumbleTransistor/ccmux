@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 from typing import Generator, Optional
 
+from rich.markup import escape
 from rich.prompt import Confirm, Prompt
 
 from ccmux import __version__, state
@@ -881,7 +882,7 @@ def do_session_note(
     else:
         current_note = session.note
         if current_note:
-            console.print(f"\n[bold cyan]Note ({name}):[/bold cyan] {current_note}\n")
+            console.print(f"\n[bold cyan]Note ({name}):[/bold cyan] {escape(current_note)}\n")
         else:
             console.print(f"\n[dim]No note set for session '{name}'.[/dim]\n")
 
