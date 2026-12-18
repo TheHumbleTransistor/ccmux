@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Optional
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from ccmux import state
@@ -119,5 +120,5 @@ def show_session_info(session_name: str, session_data) -> None:
     console.print(f"[bold cyan]Type:[/bold cyan]       {'worktree' if is_worktree else 'main repo'}")
     console.print(f"[bold cyan]Branch:[/bold cyan]     {branch}")
     note = session_data.note or "(none)"
-    console.print(f"[bold cyan]Note:[/bold cyan]       {note}")
+    console.print(f"[bold cyan]Note:[/bold cyan]       {escape(note)}")
     console.print(f"[bold cyan]Path:[/bold cyan]       {session_path}\n")

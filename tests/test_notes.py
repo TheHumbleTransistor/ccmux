@@ -1,8 +1,12 @@
 """Tests for note rendering: Markdown links as labels and terminal hyperlinks."""
 
+import io
 from unittest.mock import patch
 
-from ccmux.display import _build_session_row
+from rich.console import Console
+
+from ccmux import display, session_ops
+from ccmux.display import _build_session_row, show_session_info
 from ccmux.notes import note_plain, note_text
 from ccmux.state.session import MainRepoSession
 
@@ -53,3 +57,27 @@ def test_list_row_counts_shown_text_not_addresses():
 def test_list_row_cuts_long_shown_text():
     row = _row("x" * 40)
     assert row["note"].plain == "x" * 27 + "..."
+
+
+RAW = "[FW-1234](https://linear.app/x/issue/FW-1234) [#1600](https://github.com/o/r/pull/1600)\nreview pending"
+
+
+def _capture(module):
+    console = Console(file=io.StringIO(), width=300, force_terminal=False)
+    return patch.object(module, "console", console), console
+
+
+def test_note_command_prints_the_stored_text_raw():
+    sess = MainRepoSession(name="fox", repo_path="/r", session_path="/r", note=RAW)
+    patcher, console = _capture(session_ops)
+    with patcher, patch("ccmux.session_ops.state.get_session", return_value=sess):
+        session_ops.do_session_note(name="fox")
+    assert console.file.getvalue().strip() == f"Note (fox): {RAW}"
+
+
+def test_info_prints_the_stored_note_raw():
+    sess = MainRepoSession(name="fox", repo_path="/r", session_path="/r", note=RAW)
+    patcher, console = _capture(display)
+    with patcher, patch("ccmux.display.get_branch_name", return_value="main"):
+        show_session_info("fox", sess)
+    assert RAW in console.file.getvalue()
