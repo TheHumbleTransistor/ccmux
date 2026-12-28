@@ -16,7 +16,9 @@ from ccmux.naming import (
     BASH_PANE_HEIGHT,
     BASH_SESSION,
     INNER_SESSION,
+    BASH_MIN_INNER_HEIGHT,
     OUTER_SESSION,
+    SIDEBAR_MIN_INNER_WIDTH,
     SIDEBAR_WIDTH,
     expanded_sidebar_width,
 )
@@ -453,19 +455,24 @@ def desktop_auto_hide(config: LayoutConfig) -> bool:
     return pref if pref is not None else config.auto_hide
 
 
-def sidebar_target_width(window_width: int, focused: bool, config: LayoutConfig, auto_hide: bool) -> int:
-    """Desktop sidebar column: full width, or the strip when auto-hide is on and it isn't focused."""
+def sidebar_target_width(window_width: int, focused: bool, config: LayoutConfig, auto_hide: bool,
+                         expanded: int | None = None) -> int:
+    """Desktop sidebar column: full width (the user's, if they dragged it), or the strip when
+    auto-hide is on and it isn't focused."""
     if focused or not auto_hide:
-        return expanded_sidebar_width(window_width)
+        if expanded is None:
+            return expanded_sidebar_width(window_width)
+        return max(1, min(expanded, window_width - SIDEBAR_MIN_INNER_WIDTH))
     return config.strip_width
 
 
-def _fit_sidebar(target: str, active: str, window_width: int, config: LayoutConfig, auto_hide: bool) -> bool:
+def _fit_sidebar(target: str, active: str, window_width: int, config: LayoutConfig, auto_hide: bool,
+                 expanded: int | None = None) -> bool:
     """Resize the desktop sidebar column for the current focus. Returns True if it changed."""
     sidebar = _find_sidebar_pane(target)
     if sidebar is None:
         return False
-    want = sidebar_target_width(window_width, sidebar == active, config, auto_hide)
+    want = sidebar_target_width(window_width, sidebar == active, config, auto_hide, expanded)
     if _tmux_out("display-message", "-t", sidebar, "-p", "#{pane_width}") == str(want):
         return False
     subprocess.run(["tmux", "resize-pane", "-t", sidebar, "-x", str(want)], capture_output=True)
@@ -592,6 +599,9 @@ def sync_layout(config: LayoutConfig | None = None, auto_hide: bool | None = Non
                 changed = True
             update_label()   # re-fit "repo: session" to the new width
             changed = _set_status(True) or changed
+            # Panes under the zoom get redistributed: the next desktop sync must restore, not record.
+            subprocess.run(["tmux", "set-option", "-w", "-u", "-t", target, "@ccmux_layout_size"],
+                           capture_output=True)
             return "mobile" if changed else "unchanged"
         changed = False
         if _is_zoomed(target):
@@ -599,19 +609,49 @@ def sync_layout(config: LayoutConfig | None = None, auto_hide: bool | None = Non
             changed = True
         changed = _set_status(False) or changed
         changed = _restore_panes(target, size[0]) or changed
+        size_key = f"{size[0]}x{size[1]}"
+        if not changed and _tmux_out("show-options", "-w", "-v", "-t", target, "@ccmux_layout_size") == size_key:
+            _remember_pane_sizes(target, config)   # same window size: the panes are as the user left them
+            restore = False
+        else:
+            restore = True   # first sync, window resized or back from mobile: tmux redistributed the rows
         active = _tmux_out("display-message", "-t", target, "-p", "#{pane_id}")
         hide = desktop_auto_hide(config) if auto_hide is None else auto_hide
-        resized = _fit_sidebar(target, active, size[0], config, hide)
-        resized = _fit_bash(target) or resized
+        resized = _fit_sidebar(target, active, size[0], config, hide, _remembered(target, "@ccmux_sidebar_width"))
+        if restore:
+            resized = _fit_bash(target, size[1]) or resized
+        set_window_option(target, "@ccmux_layout_size", size_key)
         return "desktop" if changed else ("resized" if resized else "unchanged")
 
 
-def _fit_bash(target: str) -> bool:
-    """Keep the bash pane at its fixed height (window resizes redistribute rows proportionally)."""
+def _remembered(target: str, option: str) -> int | None:
+    """A pane size the user chose by dragging (a window option), if any."""
+    value = _tmux_out("show-options", "-w", "-v", "-t", target, option)
+    return int(value) if value.isdigit() and int(value) > 0 else None
+
+
+def _remember_pane_sizes(target: str, config: LayoutConfig) -> None:
+    """Save the bash height and the expanded sidebar width as the user left them."""
     bash = _find_bash_pane(target)
-    if bash is None or _tmux_out("display-message", "-t", bash, "-p", "#{pane_height}") == str(BASH_PANE_HEIGHT):
+    if bash is not None:
+        set_window_option(target, "@ccmux_bash_height", _tmux_out("display-message", "-t", bash, "-p", "#{pane_height}"))
+    sidebar = _find_sidebar_pane(target)
+    if sidebar is not None:
+        width = _tmux_out("display-message", "-t", sidebar, "-p", "#{pane_width}")
+        if width.isdigit() and int(width) > config.strip_width:   # a collapsed strip isn't the user's width
+            set_window_option(target, "@ccmux_sidebar_width", width)
+
+
+def _fit_bash(target: str, window_height: int) -> bool:
+    """Put the bash pane back at the user's height (default BASH_PANE_HEIGHT) after a window resize."""
+    bash = _find_bash_pane(target)
+    if bash is None:
         return False
-    subprocess.run(["tmux", "resize-pane", "-t", bash, "-y", str(BASH_PANE_HEIGHT)], capture_output=True)
+    want = _remembered(target, "@ccmux_bash_height") or BASH_PANE_HEIGHT
+    want = str(max(1, min(want, window_height - BASH_MIN_INNER_HEIGHT)))
+    if _tmux_out("display-message", "-t", bash, "-p", "#{pane_height}") == want:
+        return False
+    subprocess.run(["tmux", "resize-pane", "-t", bash, "-y", want], capture_output=True)
     return True
 
 

@@ -27,6 +27,7 @@ OUTER_SESSION = "ccmux"
 SIDEBAR_WIDTH = 41   # 4 chars wider than 37-char CCMUX ASCII art title
 BASH_PANE_HEIGHT = 4
 SIDEBAR_MIN_INNER_WIDTH = 20   # an expanded sidebar always leaves Claude at least this many columns
+BASH_MIN_INNER_HEIGHT = 5      # a dragged-tall bash pane always leaves Claude at least this many rows
 
 # Adaptive layout defaults (overridable in ~/.ccmux/config.toml, [layout] / [sidebar])
 COMPACT_WIDTH = 100   # below this many columns the bash pane is hidden

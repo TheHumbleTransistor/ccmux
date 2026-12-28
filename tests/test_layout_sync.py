@@ -358,3 +358,80 @@ def test_inner_hooks_never_block_tmux(outer, tmp_path, monkeypatch):
     for name in ("alert-bell", "after-select-window", "alert-activity"):
         line = next(l for l in hooks.splitlines() if l.startswith(name))
         assert "run-shell -b" in line, line
+
+
+# --- dragged pane sizes stick (issue #78) ----------------------------------------------------
+
+def _drag(pane: str, **size) -> None:
+    """What dragging a border does: resize one pane, the window stays the same size."""
+    args = [a for k, v in size.items() for a in (f"-{k}", str(v))]
+    tmux("resize-pane", "-t", pane, *args)
+
+
+def test_dragged_bash_height_survives_focus_changes(outer):
+    session_layout.sync_layout(CFG, auto_hide=False)       # first sync: the defaults
+    bash = session_layout._find_bash_pane(outer)
+    _drag(bash, y=20)
+    for pane in (bash, session_layout._find_pane(outer, "=ccmux-inner"), bash):
+        tmux("select-pane", "-t", pane)                     # each click runs layout-sync
+        session_layout.sync_layout(CFG, auto_hide=False)
+        assert geometry(bash)["pane_height"] == 20
+    assert tmux("show-options", "-w", "-v", "-t", outer, "@ccmux_bash_height") == "20"
+
+
+def test_dragged_sidebar_width_survives_focus_changes(outer):
+    session_layout.sync_layout(CFG, auto_hide=False)
+    side = session_layout._find_sidebar_pane(outer)
+    _drag(side, x=57)
+    session_layout.sync_layout(CFG, auto_hide=False)
+    assert geometry(side)["pane_width"] == 57
+
+
+def test_dragged_sizes_come_back_after_a_window_resize(outer):
+    session_layout.sync_layout(CFG, auto_hide=False)
+    bash, side = session_layout._find_bash_pane(outer), session_layout._find_sidebar_pane(outer)
+    _drag(bash, y=20)
+    _drag(side, x=57)
+    session_layout.sync_layout(CFG, auto_hide=False)        # a click records them
+    for w, h in ((200, 60), (160, 45)):
+        resize(outer, w, h)                                 # tmux redistributes rows proportionally
+        session_layout.sync_layout(CFG, auto_hide=False)
+        assert geometry(bash)["pane_height"] == 20 and geometry(side)["pane_width"] == 57
+
+
+def test_remembered_sizes_are_clamped_to_fit_the_window(outer):
+    session_layout.sync_layout(CFG, auto_hide=False)
+    bash, side = session_layout._find_bash_pane(outer), session_layout._find_sidebar_pane(outer)
+    _drag(bash, y=35)
+    _drag(side, x=120)
+    session_layout.sync_layout(CFG, auto_hide=False)
+    resize(outer, 110, 30)
+    session_layout.sync_layout(CFG, auto_hide=False)
+    assert geometry(side)["pane_width"] == 110 - 20         # Claude keeps SIDEBAR_MIN_INNER_WIDTH columns
+    assert geometry(bash)["pane_height"] <= 30 - 5          # ... and BASH_MIN_INNER_HEIGHT rows
+
+
+def test_auto_hide_expands_to_the_dragged_width(outer):
+    side = session_layout._find_sidebar_pane(outer)
+    inner = session_layout._find_pane(outer, "=ccmux-inner")
+    tmux("select-pane", "-t", side)
+    session_layout.sync_layout(CFG, auto_hide=True)
+    _drag(side, x=57)
+    tmux("select-pane", "-t", inner)
+    session_layout.sync_layout(CFG, auto_hide=True)
+    assert geometry(side)["pane_width"] == 3                # collapsed while Claude has focus
+    tmux("select-pane", "-t", side)
+    session_layout.sync_layout(CFG, auto_hide=True)
+    assert geometry(side)["pane_width"] == 57               # expanded to the user's width, not 41
+
+
+def test_mobile_and_back_restores_instead_of_recording(outer):
+    session_layout.sync_layout(CFG, auto_hide=False)
+    bash = session_layout._find_bash_pane(outer)
+    _drag(bash, y=12)
+    session_layout.sync_layout(CFG, auto_hide=False)
+    resize(outer, 60, 30)
+    session_layout.sync_layout(CFG)                         # phone: zoomed, rows redistributed underneath
+    resize(outer, 160, 45)
+    assert session_layout.sync_layout(CFG, auto_hide=False) == "desktop"
+    assert geometry(bash)["pane_height"] == 12
